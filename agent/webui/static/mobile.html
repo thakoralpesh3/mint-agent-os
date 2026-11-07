@@ -1393,6 +1393,15 @@
             { step: 3, title: "Run end-to-end verification and health check", agent: "VerifierAgent", status: "COMPLETED" }
           ]
         };
+      } else if (endpoint === "/api/check_update") {
+        data = {
+          agent_os: { update_available: false, message: "Aradhya Agent OS is completely up to date!" },
+          mint_updates: { available: false, count: 0, packages: [] },
+          flatpak_updates: { available: false, count: 0, packages: [] },
+          openwebui: { version: "1.0.0-embedded", type: "native-embedded", url: "http://127.0.0.1:8888", status: "running" }
+        };
+      } else if (endpoint === "/api/launch_software_manager" || endpoint === "/api/launch_update_manager") {
+        data = { status: "success", message: "Launched system management utility." };
       } else if (endpoint === "/api/remote/recon") {
         data = {
           summary: "Perimeter recon scan complete. 2 focal signatures locked.",

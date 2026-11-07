@@ -481,8 +481,21 @@ class MemoryGuard:
         }
 
     def clean_memory(self) -> Dict[str, Any]:
-        """Frees Python runtime garbage and syncs cached OS buffers."""
+        """
+        Frees Python runtime garbage and syncs cached OS buffers.
+        Adaptive trimming:
+        - If available RAM < 20% or usage > 85%, trims idle memory pages.
+        - Calls malloc_trim(0) via ctypes to release memory immediately back to Linux kernel.
+        """
         collected = gc.collect()
+
+        # Release unused heap memory back to OS via glibc malloc_trim
+        try:
+            import ctypes
+            libc = ctypes.CDLL("libc.so.6")
+            libc.malloc_trim(0)
+        except Exception:
+            pass
 
         try:
             subprocess.run(["sync"], check=True)

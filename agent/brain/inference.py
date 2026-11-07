@@ -881,22 +881,32 @@ class AgentBrain:
         # Step 2: Direct Shell Command Check ($ or !)
         elif user_prompt.startswith("!") or user_prompt.startswith("$"):
             cmd = user_prompt[1:].strip()
-            perm = self.permissions.check_permission("terminal_execute", {"command": cmd}, prompt_cli=prompt_cli)
-            if not perm.get("allowed"):
+            # Safety Sandbox Check before execution
+            sc_check = self.security.self_counter.record_action_and_check(cmd)
+            if sc_check.get("circuit_tripped"):
                 res = {
-                    "thought": f"Safe Mode: Awaiting approval to execute bash command: '{cmd}'",
-                    "permission": perm,
-                    "execution_mode": "permission_blocked",
+                    "thought": f"Safety Barrier: Shell command halted by Agent Self-Governor.",
+                    "circuit_breaker": sc_check,
+                    "execution_mode": "self_counter_circuit_break",
                     "latency_ms": round((time.time() - start_time) * 1000, 2)
                 }
             else:
-                res = {
-                    "thought": f"Direct shell execution: {cmd}",
-                    "result": self.terminal.execute(cmd),
-                    "execution_mode": "terminal_direct",
-                    "permission_mode": self.permissions.mode,
-                    "latency_ms": round((time.time() - start_time) * 1000, 2)
-                }
+                perm = self.permissions.check_permission("terminal_execute", {"command": cmd}, prompt_cli=prompt_cli)
+                if not perm.get("allowed"):
+                    res = {
+                        "thought": f"Safe Mode: Awaiting approval to execute bash command: '{cmd}'",
+                        "permission": perm,
+                        "execution_mode": "permission_blocked",
+                        "latency_ms": round((time.time() - start_time) * 1000, 2)
+                    }
+                else:
+                    res = {
+                        "thought": f"Direct shell execution: {cmd}",
+                        "result": self.terminal.execute(cmd),
+                        "execution_mode": "terminal_direct",
+                        "permission_mode": self.permissions.mode,
+                        "latency_ms": round((time.time() - start_time) * 1000, 2)
+                    }
 
         # Step 3: Local SLM Reasoning Fallback
         else:
@@ -919,8 +929,10 @@ class AgentBrain:
             if self.interaction.modality == "notification":
                 self.interaction.send_desktop_notification("Aradhya", res["thought"])
 
-        # Enforce instant garbage collection on Tier 0 low-RAM systems to keep RSS under 30MB
-        if self.hardware_tier.get("is_nano_spec"):
+        # Adaptive memory compaction: Release heap memory after each interaction
+        if self.hardware_tier.get("is_nano_spec") or self.memory.get_memory_stats().get("usage_percent", 0) > 80:
+            self.memory.clean_memory()
+        else:
             import gc
             gc.collect()
 

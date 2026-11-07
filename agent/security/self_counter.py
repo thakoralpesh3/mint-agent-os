@@ -46,7 +46,9 @@ class SelfCounterCircuitBreaker:
             r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",  # Fork bomb
             r">\s*/dev/(sd|nvme|hd)",
             r"chmod\s+-R\s+777\s+/",
-            r"chown\s+-R\s+.*:.*\s+/"
+            r"chown\s+-R\s+.*:.*\s+/",
+            r"curl\s+.*\|\s*(sudo\s+)?(bash|sh)",  # Unverified remote pipe to shell
+            r"wget\s+.*-O-\s*\|\s*(sudo\s+)?(bash|sh)"
         ]
         import re
         for dp in destructive_patterns:
