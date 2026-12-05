@@ -1355,6 +1355,9 @@
         const p = (body.prompt || "").toLowerCase();
         let reply = "All system diagnostics reporting nominal. Standing by for commands.";
         if (p.includes("status")) reply = "CPU: 14%, RAM: 840MB/16GB, Battery: 98% (Charging), DEFCON 5 SECURE.";
+        else if (p.includes("remember")) reply = "Stored in persistent neural memory.";
+        else if (p.includes("recall")) reply = "Neural recall active: retrieved saved facts and recent routines.";
+        else if (p.includes("routine")) reply = "Neural routine engine ready. Say 'create routine <name>: <step1> then <step2>'.";
         else if (p.includes("antigravity") || p.includes("task") || p.includes("goal")) reply = "Antigravity multi-agent autonomous planner online and ready.";
         else if (p.includes("hello") || p.includes("hi")) reply = "Greetings boss. Aradhya Agent OS is ready on your command.";
         else reply = `Understood. Analyzing objective '${body.prompt}'. Executing through local agent sandbox.`;
@@ -1402,6 +1405,8 @@
         };
       } else if (endpoint === "/api/launch_software_manager" || endpoint === "/api/launch_update_manager") {
         data = { status: "success", message: "Launched system management utility." };
+      } else if (endpoint === "/api/neural_memory") {
+        data = { facts_count: 1, routines_count: 1, events_count: 3, recent_facts: [{ fact: "Demo neural memory ready" }], routines: ["focus mode"] };
       } else if (endpoint === "/api/remote/recon") {
         data = {
           summary: "Perimeter recon scan complete. 2 focal signatures locked.",

@@ -19,6 +19,7 @@ from agent.core.permission_manager import PermissionManager
 from agent.core.interaction_manager import InteractionManager
 from agent.core.marvel_agents import MarvelAgentManager
 from agent.core.memory_guard import MemoryGuard
+from agent.core.neural_memory import NeuralMemory
 from agent.security.guardian import SecurityGuardian
 from agent.brain.model_manager import ModelManager
 from agent.core.updater import OSUpdater
@@ -48,6 +49,7 @@ class AgentBrain:
         self.harold = harold_skills
         self.goal_engine = AntigravityGoalEngine(self)
         self.memory = MemoryGuard()
+        self.neural_memory = NeuralMemory()
         self.security = SecurityGuardian(self.permissions)
         self.models = ModelManager()
         self.updater = OSUpdater()
@@ -661,6 +663,61 @@ class AgentBrain:
                 "result": res
             }
 
+        # 3b. Persistent Neural Memory & Teachable Routines
+        rem_m = re.match(r"^(?:remember(?:\s+that)?|note(?:\s+that)?)\s+(.+)$", prompt.strip(), re.IGNORECASE)
+        if rem_m:
+            res = self.neural_memory.remember(rem_m.group(1))
+            return {
+                "thought": f"Stored in persistent neural memory: '{rem_m.group(1)}'",
+                "result": res
+            }
+
+        rec_m = re.match(r"^(?:recall|what do you remember(?:\s+about)?|memory\s+search)\s*(.*)$", prompt.strip(), re.IGNORECASE)
+        if rec_m:
+            q = rec_m.group(1).strip()
+            res = self.neural_memory.recall(q)
+            if res["match_count"] > 0:
+                top_facts = "; ".join(f["fact"] for f in res["matches"])
+                thought = f"Neural recall ({res['match_count']} match(es)): {top_facts}"
+            else:
+                thought = f"No saved facts matched '{q}'. Recent events: {len(res['recent_events'])}."
+            return {"thought": thought, "result": res}
+
+        fgt_m = re.match(r"^forget\s+(.+)$", prompt.strip(), re.IGNORECASE)
+        if fgt_m:
+            res = self.neural_memory.forget(fgt_m.group(1))
+            return {
+                "thought": f"Cleared {res.get('removed', 0)} matching memory entry(s).",
+                "result": res
+            }
+
+        rt_save = re.match(r"^(?:create|teach|save)\s+routine\s+([^:]+):\s*(.+)$", prompt.strip(), re.IGNORECASE)
+        if rt_save:
+            res = self.neural_memory.save_routine(rt_save.group(1), rt_save.group(2))
+            return {
+                "thought": f"Learned routine '{res.get('routine')}' with {len(res.get('steps', []))} step(s).",
+                "result": res
+            }
+
+        if any(w in p for w in ["list routines", "my routines", "show routines"]):
+            res = self.neural_memory.list_routines()
+            names = ", ".join(res["routines"].keys()) or "none yet"
+            return {
+                "thought": f"Teachable routines ({res['count']}): {names}",
+                "result": res
+            }
+
+        rt_run = re.match(r"^(?:run|execute)\s+routine\s+(.+)$", prompt.strip(), re.IGNORECASE)
+        if rt_run:
+            res = self.neural_memory.run_routine(
+                rt_run.group(1),
+                lambda step: self.process_command(step, prompt_cli=prompt_cli, speak_reply=False)
+            )
+            return {
+                "thought": f"Routine '{rt_run.group(1).strip()}' status: {res.get('status')}",
+                "result": res
+            }
+
         # 4. Memory & Butter-Smooth Linux Mint Performance
         if any(w in p for w in ["smooth mint", "butter smooth", "optimize smoothness", "tune smoothness", "smooth performance"]):
             res = self.memory.tune_kernel_smoothness()
@@ -930,6 +987,9 @@ class AgentBrain:
                 self.interaction.send_desktop_notification("Aradhya", res["thought"])
 
         # Adaptive memory compaction: Release heap memory after each interaction
+        if res and res.get("execution_mode") != "self_counter_circuit_break":
+            self.neural_memory.log_event(user_prompt, res.get("execution_mode", "standard"))
+
         if self.hardware_tier.get("is_nano_spec") or self.memory.get_memory_stats().get("usage_percent", 0) > 80:
             self.memory.clean_memory()
         else:

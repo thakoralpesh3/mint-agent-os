@@ -134,6 +134,27 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status_data)
             return
 
+        # 1c-2. Local Agent Fleet Status API
+        if path == "/api/fleet":
+            if not self._is_authenticated():
+                self._send_json({"error": "Unauthorized"}, 401)
+                return
+            home = Path.home()
+            agents = []
+            for name in (
+                "apk-tv-converter-agent",
+                "aradhya-agent",
+                "book-publishing-agent",
+                "mint-agent-os",
+                "web-to-apk-agent",
+                "web-to-ipa-agent",
+                "youtube-agent",
+            ):
+                p = home / name
+                agents.append({"name": name, "present": p.exists(), "path": str(p)})
+            self._send_json({"agents": agents})
+            return
+
         # 1d. Remote Live Desktop Screenshot
         if path == "/api/remote/screenshot":
             if not self._is_authenticated():
@@ -226,6 +247,11 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/check_update":
             update_data = self.brain.updater.get_software_updates_summary()
             self._send_json(update_data)
+            return
+
+        # 6b. Persistent Neural Memory & Routines API: GET /api/neural_memory
+        if path == "/api/neural_memory":
+            self._send_json(self.brain.neural_memory.get_summary())
             return
 
         # 7. Linux Mint PC Smoothness & Hardware Audit: GET /api/smoothness
