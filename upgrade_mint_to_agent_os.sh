@@ -142,6 +142,7 @@ if [ -d "$SCRIPT_SOURCE_DIR/agent" ]; then
   cp -rf "$SCRIPT_SOURCE_DIR/agent" "$INSTALL_DIR/"
   cp -rf "$SCRIPT_SOURCE_DIR/iso_builder" "$INSTALL_DIR/" || true
   cp -rf "$SCRIPT_SOURCE_DIR/README.md" "$INSTALL_DIR/" || true
+  cp -f "$SCRIPT_SOURCE_DIR/install_antigravity.sh" "$INSTALL_DIR/"
 else
   echo "Cloning latest MintPilot Agent OS from GitHub..."
   if [ -d "$INSTALL_DIR/.git" ]; then
@@ -153,6 +154,12 @@ fi
 
 # Ensure user permissions
 chown -R "$TARGET_USER:$TARGET_USER" "$INSTALL_DIR"
+
+# Install Antigravity from Google's signed apt repository.
+echo -e "\n${BLUE}🛸 Installing Antigravity...${RESET}"
+chmod +x "$INSTALL_DIR/install_antigravity.sh"
+"$INSTALL_DIR/install_antigravity.sh"
+echo -e "${GREEN}✓ Antigravity installed successfully.${RESET}"
 
 # 6. Install Polkit Rules & Global Commands
 echo -e "\n${BLUE}⚙️ Step 5/7: Configuring Hardware Permissions & Global CLI...${RESET}"

@@ -68,13 +68,43 @@ echo "Injecting MintPilot Agent Core into /opt/mint-agent..."
 sudo mkdir -p "$WORK_DIR/custom_root/opt/mint-agent"
 sudo rsync -a --exclude='.git' --exclude='iso_builder/work' --exclude='iso_builder/cache' "$BASE_DIR/" "$WORK_DIR/custom_root/opt/mint-agent/"
 
+# 6. Install Antigravity from Google's signed apt repository in the image.
+echo "Installing Antigravity into the custom OS image..."
+sudo install -D -m 0755 "$BASE_DIR/install_antigravity.sh" \
+    "$WORK_DIR/custom_root/usr/local/sbin/install-antigravity"
+RESOLV_BACKUP_DIR=$(mktemp -d "$WORK_DIR/resolv.XXXXXX")
+sudo cp -a "$WORK_DIR/custom_root/etc/resolv.conf" "$RESOLV_BACKUP_DIR/resolv.conf"
+sudo rm -f "$WORK_DIR/custom_root/etc/resolv.conf"
+sudo cp -L /etc/resolv.conf "$WORK_DIR/custom_root/etc/resolv.conf"
+cleanup_chroot_mounts() {
+    for mount_path in \
+        "$WORK_DIR/custom_root/sys" \
+        "$WORK_DIR/custom_root/proc" \
+        "$WORK_DIR/custom_root/dev"; do
+        if mountpoint -q "$mount_path"; then
+            sudo umount -R "$mount_path"
+        fi
+    done
+    sudo rm -f "$WORK_DIR/custom_root/etc/resolv.conf"
+    sudo cp -a "$RESOLV_BACKUP_DIR/resolv.conf" "$WORK_DIR/custom_root/etc/resolv.conf"
+    rm -rf "$RESOLV_BACKUP_DIR"
+}
+trap cleanup_chroot_mounts EXIT
+for mount_dir in dev proc sys; do
+    sudo mount --rbind "/$mount_dir" "$WORK_DIR/custom_root/$mount_dir"
+    sudo mount --make-rslave "$WORK_DIR/custom_root/$mount_dir"
+done
+sudo chroot "$WORK_DIR/custom_root" /usr/local/sbin/install-antigravity
+cleanup_chroot_mounts
+trap - EXIT
+
 # Permissions and CLI symlink
 sudo chmod +x "$WORK_DIR/custom_root/opt/mint-agent/agent/cli.py"
 sudo chmod +x "$WORK_DIR/custom_root/opt/mint-agent/agent/main.py"
 sudo chmod +x "$WORK_DIR/custom_root/opt/mint-agent/agent/ui/hud_overlay.py"
 sudo ln -sf /opt/mint-agent/agent/cli.py "$WORK_DIR/custom_root/usr/local/bin/mint-agent"
 
-# 6. Install Systemd Services & Autostart
+# 7. Install Systemd Services & Autostart
 echo "Installing systemd service and desktop autostart..."
 sudo cp "$SCRIPT_DIR/configs/mint-agent.service" "$WORK_DIR/custom_root/etc/systemd/system/"
 sudo cp "$SCRIPT_DIR/configs/mint-agent-hud.desktop" "$WORK_DIR/custom_root/etc/xdg/autostart/"
@@ -85,7 +115,7 @@ sudo cp "$SCRIPT_DIR/configs/99-mint-agent-permissions.rules" "$WORK_DIR/custom_
 # Enable agent systemd service inside chroot
 sudo chroot "$WORK_DIR/custom_root" systemctl enable mint-agent.service 2>/dev/null || true
 
-# 7. Configure Desktop Hotkey (Super+Space for HUD)
+# 8. Configure Desktop Hotkey (Super+Space for HUD)
 echo "Configuring Cinnamon & XFCE desktop hotkeys..."
 sudo mkdir -p "$WORK_DIR/custom_root/etc/dconf/db/local.d"
 cat << 'EOF' | sudo tee "$WORK_DIR/custom_root/etc/dconf/db/local.d/01-mint-agent" > /dev/null
@@ -99,7 +129,7 @@ name='MintPilot HUD'
 EOF
 sudo chroot "$WORK_DIR/custom_root" dconf update 2>/dev/null || true
 
-# 8. Recompress SquashFS
+# 9. Recompress SquashFS
 echo "Rebuilding casper/filesystem.squashfs (this may take several minutes)..."
 sudo rm -f "$WORK_DIR/iso_root/casper/filesystem.squashfs"
 sudo mksquashfs "$WORK_DIR/custom_root" "$WORK_DIR/iso_root/casper/filesystem.squashfs" -comp xz -b 1048576 -noappend
@@ -107,14 +137,14 @@ sudo mksquashfs "$WORK_DIR/custom_root" "$WORK_DIR/iso_root/casper/filesystem.sq
 # Update filesystem size
 printf $(sudo du -sx --block-size=1 "$WORK_DIR/custom_root" | cut -f1) | sudo tee "$WORK_DIR/iso_root/casper/filesystem.size" > /dev/null
 
-# 9. Update MD5 Sums
+# 10. Update MD5 Sums
 echo "Recalculating MD5 checksums..."
 cd "$WORK_DIR/iso_root"
 sudo rm -f md5sum.txt
 find -type f -not -name 'md5sum.txt' -not -path './isolinux/*' -not -path './boot/*' | sudo xargs md5sum | sudo tee md5sum.txt > /dev/null
 cd "$SCRIPT_DIR"
 
-# 10. Generate Hybrid Bootable ISO with xorriso
+# 11. Generate Hybrid Bootable ISO with xorriso
 echo "Building final hybrid bootable ISO with xorriso..."
 sudo xorriso -as mkisofs \
     -r -V "Linux Mint AI Agent OS" \
