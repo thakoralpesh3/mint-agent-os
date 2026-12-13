@@ -3838,6 +3838,7 @@ Compatibility: Fully compatible with Linux Mint 2GB-4GB RAM requirements.`);
 <span style="color:#2ecc71;">✓ Total Agent Memory: 31.4 MB. 1GB RAM budget 100% respected.</span>
 `;
       }
+    }, 500);
   },
 
   // ==================== WINDOW 11: REMOTE ACCESS COMPANION SIMULATION ====================

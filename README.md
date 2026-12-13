@@ -100,6 +100,7 @@ Experience the Linux Mint AI Agent OS & Cyber Defense Guardian directly in your 
 - **Cinnamon 22.3 Desktop**: Drag, resize, maximize, and stack windows.
 - **🛡️ Cyber Defense Guardian Window**: View live Cybersecurity Hardening Score (92/100), active UFW firewall shield, anti-tamper tripwire, and 1-click threat scan.
 - **🍃 MintPilot Open WebUI Window**: Chat with the agent, toggle **⚡ Turbo vs 🛡️ Safe Mode**, and monitor live RAM/CPU gauges.
+- **🪐 Antigravity IDE Preview**: Open the simulated editor from the desktop, Start menu, or dock. The web simulator is a UI preview; the actual Antigravity application runs in the installed Mint OS.
 - **💻 Functional Bash Terminal**: Test commands (`mint-agent --security`, `mint-agent --scan-threats`, `mint-agent --lockdown`, `neofetch`, `free -h`).
 - **🦊 Firefox & 📁 Nemo Files**: Simulated web browsing and directory exploration.
 - **Floating HUD Overlay**: Press **`Super + Space`** to trigger the command bar.
