@@ -25,11 +25,12 @@ Get the full operating system ISO image or flash it directly to a USB drive to b
    - **[Download LinuxMint-AI-Agent-Edition.iso (GitHub Releases)](https://github.com/thakoralpesh3/mint-agent-os/releases/latest)**
    - Base: **Linux Mint 22.3 (Zena) 64-bit Cinnamon**
    - Architecture: **x86_64** (UEFI & Legacy BIOS bootable)
-   - Pre-installed: MintPilot Daemon, Open WebUI, Offline Qwen SLM, Cyber Guardian & DEFCON Matrix
+   - Builds from current source include MintPilot Daemon, Open WebUI, Offline Qwen SLM, Cyber Guardian, DEFCON Matrix, and Google Antigravity IDE. Published ISOs need to be rebuilt from this source to include Antigravity.
 2. **In-Place Upgrade (Convert existing Linux Mint without USB or reformatting)**:
    ```bash
    curl -sSL https://raw.githubusercontent.com/thakoralpesh3/mint-agent-os/main/upgrade_mint_to_agent_os.sh | sudo bash
    ```
+   The upgrade installs Antigravity from Google's signed apt repository. An internet connection and an `amd64` system are required.
 
 ---
 

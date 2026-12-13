@@ -1,6 +1,6 @@
 # 🍃 Linux Mint AI Agent Edition — ISO Remastering Guide
 
-This module provides a fully automated pipeline to build a bootable Linux Mint OS ISO (`LinuxMint-AI-Agent-Edition.iso`) with **MintPilot** embedded directly into the OS.
+This module provides a fully automated pipeline to build a bootable Linux Mint OS ISO (`LinuxMint-AI-Agent-Edition.iso`) with **MintPilot** and **Google Antigravity** installed directly into the OS. The build downloads and verifies Antigravity through Google's signed apt repository, so it requires internet access while remastering.
 
 ---
 
@@ -51,3 +51,6 @@ sudo dd if=LinuxMint-AI-Agent-Edition.iso of=/dev/sdX bs=4M status=progress conv
    - **System Tray Applet**: Live indicator in Linux Mint panel showing battery, memory health, and quick actions.
    - **Systemd Autostart**: Starts automatically on laptop boot (`mint-agent.service`).
    - **Passwordless Hardware Polkit Rule**: No root password popups when adjusting volume, brightness, or putting the laptop to sleep.
+4. **Google Antigravity IDE**
+   - Installed from Google's signed `antigravity` apt repository in the custom ISO and by the in-place upgrade script.
+   - Requires an internet connection during installation and an `amd64` system.
