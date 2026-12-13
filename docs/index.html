@@ -107,6 +107,10 @@
         <div class="icon-img">🤖</div>
         <div class="icon-label">MintPilot AI</div>
       </div>
+      <div class="desktop-icon" data-app="antigravity">
+        <div class="icon-img">🪐</div>
+        <div class="icon-label">Antigravity IDE</div>
+      </div>
       <div class="desktop-icon" data-app="security">
         <div class="icon-img">🛡️</div>
         <div class="icon-label">Cyber Defense</div>
@@ -2137,6 +2141,60 @@ mint-agent --harold all</pre>
 
   </div>
 
+  <!-- ==================== ANTIGRAVITY IDE SIMULATOR ==================== -->
+  <div id="win-antigravity" class="window" data-icon="🪐" style="top: 35px; left: 120px; width: 1080px; height: 640px; display: none;">
+    <div class="window-titlebar">
+      <div class="window-title">
+        <span>🪐 Antigravity IDE — Simulator Preview</span>
+      </div>
+      <div class="window-controls">
+        <button class="win-btn win-minimize" onclick="WindowManager.minimizeWindow('win-antigravity')" title="Minimize">—</button>
+        <button class="win-btn win-maximize" onclick="WindowManager.maximizeWindow('win-antigravity')" title="Maximize">□</button>
+        <button class="win-btn win-close" onclick="WindowManager.closeWindow('win-antigravity')" title="Close">✕</button>
+      </div>
+    </div>
+    <div class="window-body antigravity-ide">
+      <div class="antigravity-ide-toolbar">
+        <span class="antigravity-ide-brand"><strong>ANTIGRAVITY</strong> <span>MintPilot workspace</span></span>
+        <span class="antigravity-ide-status"><span></span> Simulator preview</span>
+      </div>
+      <div class="antigravity-ide-workspace">
+        <aside class="antigravity-ide-files">
+          <div class="antigravity-ide-section">EXPLORER</div>
+          <div class="antigravity-ide-project">⌄ mint-agent-os</div>
+          <div class="antigravity-ide-file active">🐍 agent.py</div>
+          <div class="antigravity-ide-file">📄 README.md</div>
+          <div class="antigravity-ide-file">⚙️ settings.json</div>
+          <div class="antigravity-ide-section antigravity-ide-section-spaced">AGENT</div>
+          <p>Describe a task to preview the Antigravity workflow. This browser simulator does not connect to a live agent.</p>
+        </aside>
+        <main class="antigravity-ide-editor">
+          <div class="antigravity-ide-tab">🐍 agent.py <span>×</span></div>
+          <pre aria-label="Example code editor"><code><span class="ag-line-no">1</span> <span class="ag-keyword">from</span> agent.core <span class="ag-keyword">import</span> MintPilot
+<span class="ag-line-no">2</span>
+<span class="ag-line-no">3</span> agent = MintPilot(mode=<span class="ag-string">"safe"</span>)
+<span class="ag-line-no">4</span>
+<span class="ag-line-no">5</span> <span class="ag-keyword">def</span> <span class="ag-function">summarize_project</span>(path):
+<span class="ag-line-no">6</span>     <span class="ag-keyword">return</span> agent.inspect(path)
+<span class="ag-line-no">7</span>
+<span class="ag-line-no">8</span> <span class="ag-keyword">if</span> __name__ == <span class="ag-string">"__main__"</span>:
+<span class="ag-line-no">9</span>     print(summarize_project(<span class="ag-string">"./agent"</span>))</code></pre>
+          <div class="antigravity-ide-editor-hint">Read-only sample editor · Native Antigravity runs in the installed Mint OS, not inside this web demo.</div>
+        </main>
+        <aside class="antigravity-ide-agent">
+          <div class="antigravity-ide-agent-title">✦ Agent</div>
+          <div class="antigravity-ide-agent-card">
+            <strong>Antigravity is ready to preview</strong>
+            <p>This simulator shows the IDE layout only. To use the real editor, launch Antigravity from the installed Linux Mint desktop.</p>
+            <a href="https://antigravity.google/" target="_blank" rel="noopener noreferrer">Visit Antigravity ↗</a>
+          </div>
+          <div class="antigravity-ide-agent-prompt">Ask about this project… <span>↥</span></div>
+        </aside>
+      </div>
+      <div class="antigravity-ide-statusbar"><span>● Ready</span><span>Python · UTF-8</span><span>MintPilot demo workspace</span></div>
+    </div>
+  </div>
+
   <!-- ==================== START MENU POPUP (CINNAMON MINTMENU) ==================== -->
   <div id="startMenu">
     <div class="menu-search-box">
@@ -2180,6 +2238,10 @@ mint-agent --harold all</pre>
         <div class="app-item" data-cat="all" onclick="WindowManager.openApp('webui'); document.getElementById('startMenu').style.display='none';">
           <span class="app-icon">🤖</span>
           <div><strong>MintPilot AI WebUI</strong><br><small style="color:#888;">Autonomous Laptop Controller & Cyber Copilot</small></div>
+        </div>
+        <div class="app-item" data-cat="all" onclick="WindowManager.openApp('antigravity'); document.getElementById('startMenu').style.display='none';">
+          <span class="app-icon">🪐</span>
+          <div><strong>Antigravity IDE (Simulator)</strong><br><small style="color:#888;">Open the in-browser IDE preview</small></div>
         </div>
         <div class="app-item" data-cat="security" onclick="WindowManager.openApp('security'); document.getElementById('startMenu').style.display='none';">
           <span class="app-icon">🛡️</span>
@@ -2271,6 +2333,7 @@ mint-agent --harold all</pre>
     <div class="panel-quick-launch">
       <div class="quick-icon" onclick="WindowManager.minimizeAllWindows()" title="Show Desktop">🖥️</div>
       <div class="quick-icon" onclick="WindowManager.openApp('welcome')" title="Welcome to Linux Mint">🍃</div>
+      <div class="quick-icon" onclick="WindowManager.openApp('antigravity')" title="Antigravity IDE Simulator">🪐</div>
       <div class="quick-icon" onclick="WindowManager.openApp('nemo')" title="Nemo Files">📁</div>
       <div class="quick-icon" onclick="WindowManager.openApp('terminal')" title="Terminal">💻</div>
       <div class="quick-icon" onclick="WindowManager.openApp('browser')" title="Firefox Web Browser">🦊</div>
