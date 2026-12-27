@@ -8,13 +8,31 @@ Enables the agent to counter itself:
 """
 
 import os
+import re
 import shutil
 import time
 import json
+import threading
+from collections import deque
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Deque
 
 SNAPSHOT_DIR = Path(os.path.expanduser("~/.config/mint-agent/snapshots"))
+
+_DESTRUCTIVE_PATTERNS = tuple(
+    re.compile(p, re.IGNORECASE)
+    for p in (
+        r"rm\s+-rf\s+(/|/\*|~|\$HOME)",
+        r"mkfs",
+        r"dd\s+if=.*of=/dev/(sd|nvme|hd)",
+        r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",  # Fork bomb
+        r">\s*/dev/(sd|nvme|hd)",
+        r"chmod\s+-R\s+777\s+/",
+        r"chown\s+-R\s+.*:.*\s+/",
+        r"curl\s+.*\|\s*(sudo\s+)?(bash|sh)",  # Unverified remote pipe to shell
+        r"wget\s+.*-O-\s*\|\s*(sudo\s+)?(bash|sh)",
+    )
+)
 
 
 class SelfCounterCircuitBreaker:
@@ -26,65 +44,60 @@ class SelfCounterCircuitBreaker:
     def __init__(self):
         self.snapshot_dir = SNAPSHOT_DIR
         self.snapshot_dir.mkdir(parents=True, exist_ok=True)
-        self.action_history: List[str] = []
+        self._lock = threading.Lock()
+        self.action_history: Deque[str] = deque(maxlen=self.MAX_CONSECUTIVE_ACTIONS + 1)
         self.circuit_tripped = False
         self.trip_reason: Optional[str] = None
         self.snapshots_index: List[Dict[str, Any]] = []
+        self._proc_status_path = f"/proc/{os.getpid()}/status"
+
+    def _read_rss_kb(self) -> int:
+        try:
+            with open(self._proc_status_path, "r") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1])
+        except Exception:
+            pass
+        return 0
 
     def record_action_and_check(self, action_signature: str) -> Dict[str, Any]:
         """
         Audits recent actions to detect runaway loops or hallucination cycles.
         If an anomaly is detected, counters the agent itself by tripping the circuit breaker.
         """
-        self.action_history.append(action_signature)
+        with self._lock:
+            self.action_history.append(action_signature)
 
-        # 1. Destructive Command Self-Quarantine Check
-        destructive_patterns = [
-            r"rm\s+-rf\s+(/|/\*|~|\$HOME)",
-            r"mkfs",
-            r"dd\s+if=.*of=/dev/(sd|nvme|hd)",
-            r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:",  # Fork bomb
-            r">\s*/dev/(sd|nvme|hd)",
-            r"chmod\s+-R\s+777\s+/",
-            r"chown\s+-R\s+.*:.*\s+/",
-            r"curl\s+.*\|\s*(sudo\s+)?(bash|sh)",  # Unverified remote pipe to shell
-            r"wget\s+.*-O-\s*\|\s*(sudo\s+)?(bash|sh)"
-        ]
-        import re
-        for dp in destructive_patterns:
-            if re.search(dp, action_signature, re.IGNORECASE):
+            # 1. Destructive Command Self-Quarantine Check (pre-compiled regexes)
+            for dp in _DESTRUCTIVE_PATTERNS:
+                if dp.search(action_signature):
+                    self.circuit_tripped = True
+                    self.trip_reason = f"Destructive action intercepted by Agent Self-Governor: '{action_signature}' matches forbidden destructive pattern."
+                    return self._counter_itself()
+
+            # 2. Total Action Threshold Check
+            if len(self.action_history) > self.MAX_CONSECUTIVE_ACTIONS:
                 self.circuit_tripped = True
-                self.trip_reason = f"Destructive action intercepted by Agent Self-Governor: '{action_signature}' matches forbidden destructive pattern."
+                self.trip_reason = f"Max consecutive autonomous actions exceeded ({len(self.action_history)} actions)."
                 return self._counter_itself()
 
-        # 2. Total Action Threshold Check
-        if len(self.action_history) > self.MAX_CONSECUTIVE_ACTIONS:
-            self.circuit_tripped = True
-            self.trip_reason = f"Max consecutive autonomous actions exceeded ({len(self.action_history)} actions)."
-            return self._counter_itself()
-
-        # 3. Repetitive Loop Check (e.g. same command executed 4 times in a row)
-        if len(self.action_history) >= self.MAX_LOOP_REPETITIONS:
-            recent = self.action_history[-self.MAX_LOOP_REPETITIONS:]
-            if len(set(recent)) == 1:
-                self.circuit_tripped = True
-                self.trip_reason = f"Runaway repetition loop detected: '{recent[0]}' repeated {self.MAX_LOOP_REPETITIONS} times."
-                return self._counter_itself()
+            # 3. Repetitive Loop Check (e.g. same command executed 4 times in a row)
+            if len(self.action_history) >= self.MAX_LOOP_REPETITIONS:
+                hist = list(self.action_history)
+                recent = hist[-self.MAX_LOOP_REPETITIONS:]
+                if len(set(recent)) == 1:
+                    self.circuit_tripped = True
+                    self.trip_reason = f"Runaway repetition loop detected: '{recent[0]}' repeated {self.MAX_LOOP_REPETITIONS} times."
+                    return self._counter_itself()
 
         # 4. Agent Memory Spike Governor (Self-Overhead containment)
-        try:
-            pid = os.getpid()
-            with open(f"/proc/{pid}/status", "r") as f:
-                for line in f:
-                    if line.startswith("VmRSS:"):
-                        rss_kb = int(re.search(r"VmRSS:\s+(\d+)", line).group(1))
-                        if rss_kb > 80000:  # >80MB
-                            self.circuit_tripped = True
-                            self.trip_reason = f"Agent internal memory consumption ({round(rss_kb/1024, 1)}MB) exceeded 80MB safety ceiling."
-                            return self._counter_itself()
-                        break
-        except Exception:
-            pass
+        rss_kb = self._read_rss_kb()
+        if rss_kb > 80000:  # >80MB
+            with self._lock:
+                self.circuit_tripped = True
+                self.trip_reason = f"Agent internal memory consumption ({round(rss_kb/1024, 1)}MB) exceeded 80MB safety ceiling."
+                return self._counter_itself()
 
         return {"status": "normal", "circuit_tripped": False}
 

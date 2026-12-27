@@ -12,6 +12,9 @@
   },
   "browser": {
     "default_browser": "firefox",
+    "agent_engine": "obscura",
+    "obscura_cdp_port": 9222,
+    "obscura_stealth": true,
     "prefer_cdp": true,
     "enable_gui_fallback": true
   },

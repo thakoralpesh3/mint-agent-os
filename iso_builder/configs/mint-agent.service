@@ -11,6 +11,12 @@ WorkingDirectory=/opt/mint-agent
 ExecStart=/usr/bin/python3 /opt/mint-agent/agent/main.py
 Restart=always
 RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+MemoryHigh=128M
+MemoryMax=256M
+CPUQuota=40%
+TasksMax=64
 
 [Install]
 WantedBy=default.target

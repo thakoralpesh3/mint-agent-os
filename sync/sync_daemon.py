@@ -85,32 +85,61 @@ def parse_transcript_to_markdown(jsonl_path: Path) -> str:
     return "\n".join(md_lines)
 
 
+_LAST_SYNC_SIGS = {}
+
+
+def _file_sig(path: Path):
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def sync_cycle() -> bool:
     """Executes a single synchronization cycle. Returns True if changes were pushed."""
     CONVERSATION_DIR.mkdir(parents=True, exist_ok=True)
     ARTIFACTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. Sync Transcripts
+    changed = False
+
+    # 1. Sync Transcripts (only when mtime_ns/size changed)
     logs_dir = BRAIN_DIR / ".system_generated" / "logs"
     transcript_src = logs_dir / "transcript.jsonl"
     transcript_full_src = logs_dir / "transcript_full.jsonl"
 
-    if transcript_src.exists():
+    sig = _file_sig(transcript_src)
+    if sig and _LAST_SYNC_SIGS.get("transcript") != sig:
         shutil.copy2(transcript_src, CONVERSATION_DIR / "transcript.jsonl")
-        # Generate formatted Markdown
         formatted_md = parse_transcript_to_markdown(transcript_src)
         with open(CONVERSATION_DIR / "CONVERSATION.md", "w", encoding="utf-8") as f:
             f.write(formatted_md)
+        _LAST_SYNC_SIGS["transcript"] = sig
+        changed = True
 
-    if transcript_full_src.exists():
+    sig_full = _file_sig(transcript_full_src)
+    if sig_full and _LAST_SYNC_SIGS.get("transcript_full") != sig_full:
         shutil.copy2(transcript_full_src, CONVERSATION_DIR / "transcript_full.jsonl")
+        _LAST_SYNC_SIGS["transcript_full"] = sig_full
+        changed = True
 
     # 2. Sync Artifacts (implementation_plan.md, walkthrough.md, etc.)
     if BRAIN_DIR.exists():
         for item in BRAIN_DIR.glob("*.md"):
-            shutil.copy2(item, ARTIFACTS_DIR / item.name)
+            art_key = f"art:{item.name}"
+            art_sig = _file_sig(item)
+            if art_sig and _LAST_SYNC_SIGS.get(art_key) != art_sig:
+                shutil.copy2(item, ARTIFACTS_DIR / item.name)
+                _LAST_SYNC_SIGS[art_key] = art_sig
+                changed = True
 
-    # 3. Check Git Status
+    # 3. Check Git Status (skip staging when nothing changed in repo or transcripts)
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=REPO_DIR, capture_output=True, text=True
+    )
+    if not status.stdout.strip() and not changed:
+        return False
+
     subprocess.run(["git", "add", "."], cwd=REPO_DIR, capture_output=True)
     status = subprocess.run(
         ["git", "status", "--porcelain"], cwd=REPO_DIR, capture_output=True, text=True

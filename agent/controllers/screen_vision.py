@@ -57,9 +57,10 @@ class ScreenVisionController:
         except Exception as e:
             return {"error": str(e), "status": "failed"}
 
-    def read_screen_text(self, bounding_box: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
+    def read_screen_text(self, bounding_box: Optional[Dict[str, int]] = None, keep_screenshot: bool = False) -> Dict[str, Any]:
         """
         Captures the screen and performs OCR to find all visible text and words.
+        Removes the temporary screenshot file afterwards unless keep_screenshot=True.
         """
         cap = self.capture_screenshot()
         if cap.get("status") != "success":
@@ -68,30 +69,46 @@ class ScreenVisionController:
         img_path = cap["file_path"]
 
         if not self._has_tesseract:
-            return {
+            result = {
                 "status": "partial",
-                "screenshot_path": img_path,
+                "screenshot_path": img_path if keep_screenshot else None,
                 "text": "",
                 "note": "tesseract-ocr not installed. Screen captured but OCR skipped."
             }
+            if not keep_screenshot and os.path.exists(img_path):
+                try:
+                    os.remove(img_path)
+                except OSError:
+                    pass
+            return result
 
+        out_base = img_path + "_ocr"
+        txt_file = out_base + ".txt"
         try:
             # Run tesseract CLI
-            out_base = img_path + "_ocr"
             subprocess.run(["tesseract", img_path, out_base, "--oem", "1", "-l", "eng"], check=True, capture_output=True)
-            txt_file = out_base + ".txt"
             if os.path.exists(txt_file):
                 with open(txt_file, "r", encoding="utf-8") as f:
                     extracted = f.read().strip()
-                os.remove(txt_file)
             else:
                 extracted = ""
 
             return {
                 "status": "success",
-                "screenshot_path": img_path,
+                "screenshot_path": img_path if keep_screenshot else None,
                 "text": extracted,
                 "text_length": len(extracted)
             }
         except Exception as e:
-            return {"error": f"OCR failed: {e}", "screenshot_path": img_path, "status": "failed"}
+            return {"error": f"OCR failed: {e}", "screenshot_path": img_path if keep_screenshot else None, "status": "failed"}
+        finally:
+            if os.path.exists(txt_file):
+                try:
+                    os.remove(txt_file)
+                except OSError:
+                    pass
+            if not keep_screenshot and os.path.exists(img_path):
+                try:
+                    os.remove(img_path)
+                except OSError:
+                    pass

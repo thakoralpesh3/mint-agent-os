@@ -9,19 +9,27 @@ while preserving the signature snappy, 60fps butter-smooth Linux Mint desktop fe
 import os
 import re
 import gc
+import ctypes
 import shutil
 import subprocess
 from pathlib import Path
 from typing import Dict, Any, Tuple, Optional
+
+try:
+    _LIBC = ctypes.CDLL("libc.so.6")
+except Exception:
+    _LIBC = None
 
 
 class MemoryGuard:
     """Monitors memory health, kernel swappiness, and process priority for 2GB-4GB Mint PCs."""
 
     SYSCTL_CONF = Path("/etc/sysctl.d/99-mint-agent-smoothness.conf")
+    _ZRAM_COMP_RE = re.compile(r"\[([a-zA-Z0-9_]+)\]")
 
     def __init__(self, high_threshold_percent: int = 85):
         self.high_threshold_percent = high_threshold_percent
+        self._proc_status_path = f"/proc/{os.getpid()}/status"
         self._enforce_nice_priority()
 
     def _enforce_nice_priority(self):
@@ -33,17 +41,26 @@ class MemoryGuard:
         except Exception:
             pass
 
+    @staticmethod
+    def _parse_meminfo() -> Dict[str, int]:
+        values: Dict[str, int] = {}
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                if line.startswith(("MemTotal:", "MemAvailable:", "SwapTotal:", "SwapFree:", "Cached:")):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        values[parts[0][:-1]] = int(parts[1])
+        return values
+
     def get_memory_stats(self) -> Dict[str, Any]:
         """Reads kernel /proc/meminfo to get accurate real-time RAM metrics."""
         try:
-            with open("/proc/meminfo", "r") as f:
-                data = f.read()
-
-            total_kb = int(re.search(r"MemTotal:\s+(\d+)", data).group(1))
-            avail_kb = int(re.search(r"MemAvailable:\s+(\d+)", data).group(1))
-            swap_total_kb = int(re.search(r"SwapTotal:\s+(\d+)", data).group(1))
-            swap_free_kb = int(re.search(r"SwapFree:\s+(\d+)", data).group(1))
-            cached_kb = int(re.search(r"Cached:\s+(\d+)", data).group(1)) if "Cached:" in data else 0
+            info = self._parse_meminfo()
+            total_kb = info["MemTotal"]
+            avail_kb = info["MemAvailable"]
+            swap_total_kb = info.get("SwapTotal", 0)
+            swap_free_kb = info.get("SwapFree", 0)
+            cached_kb = info.get("Cached", 0)
 
             used_kb = total_kb - avail_kb
             used_pct = round((used_kb / total_kb) * 100, 1)
@@ -308,17 +325,21 @@ class MemoryGuard:
 
     def tune_kernel_smoothness(self) -> Dict[str, Any]:
         """
-        Applies Linux Mint low-RAM smoothness optimizations:
-        1. Sets vm.swappiness=10 (avoids early disk swap thrashing)
-        2. Sets vm.vfs_cache_pressure=50 (keeps Nemo file cache in RAM)
-        3. Sets vm.dirty_background_ratio=5 and dirty_ratio=10 (avoids I/O write freezes)
+        Applies Linux Mint low-RAM smoothness optimizations (ZRAM-aware):
+        - With ZRAM active: vm.swappiness=100, vm.vfs_cache_pressure=100
+        - Without ZRAM: vm.swappiness=10, vm.vfs_cache_pressure=50
+        - Sets vm.dirty_background_ratio=5 and dirty_ratio=10 (avoids I/O write freezes)
         """
         tuned_settings = []
         errors = []
 
+        has_zram = self.get_zram_stats().get("active", False)
+        ideal_swappiness = "100" if has_zram else "10"
+        ideal_vfs_pressure = "100" if has_zram else "50"
+
         params = [
-            ("vm.swappiness", "10"),
-            ("vm.vfs_cache_pressure", "50"),
+            ("vm.swappiness", ideal_swappiness),
+            ("vm.vfs_cache_pressure", ideal_vfs_pressure),
             ("vm.dirty_background_ratio", "5"),
             ("vm.dirty_ratio", "10")
         ]
@@ -341,8 +362,8 @@ class MemoryGuard:
         try:
             conf_content = (
                 "# Linux Mint Butter-Smooth Performance Tuning (MintPilot)\n"
-                "vm.swappiness = 10\n"
-                "vm.vfs_cache_pressure = 50\n"
+                f"vm.swappiness = {ideal_swappiness}\n"
+                f"vm.vfs_cache_pressure = {ideal_vfs_pressure}\n"
                 "vm.dirty_background_ratio = 5\n"
                 "vm.dirty_ratio = 10\n"
             )
@@ -359,26 +380,27 @@ class MemoryGuard:
             "status": "success" if tuned_settings else "partial",
             "applied_tunings": tuned_settings,
             "errors": errors,
+            "zram_active": has_zram,
             "current_settings": current,
             "message": "Kernel memory parameters optimized for 60fps butter-smooth Linux Mint performance."
         }
 
-    def get_agent_process_footprint(self) -> Dict[str, Any]:
+    def get_agent_process_footprint(self, mem_stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Calculates current agent memory consumption to prove ultra-light footprint (<35MB)."""
         pid = os.getpid()
         rss_kb = 0
         try:
-            with open(f"/proc/{pid}/status", "r") as f:
+            with open(self._proc_status_path, "r") as f:
                 for line in f:
                     if line.startswith("VmRSS:"):
-                        rss_kb = int(re.search(r"VmRSS:\s+(\d+)", line).group(1))
+                        rss_kb = int(line.split()[1])
                         break
         except Exception:
             pass
 
         rss_mb = round(rss_kb / 1024, 2)
-        mem_stats = self.get_memory_stats()
-        total_mb = mem_stats.get("total_mb", 4000)
+        stats = mem_stats if mem_stats is not None else self.get_memory_stats()
+        total_mb = max(stats.get("total_mb", 4000), 1)
         overhead_pct = round((rss_mb / total_mb) * 100, 3)
 
         return {
@@ -389,11 +411,11 @@ class MemoryGuard:
             "nice_priority": os.nice(0) if hasattr(os, "nice") else 0
         }
 
-    def verify_mint_compatibility(self) -> Dict[str, Any]:
+    def verify_mint_compatibility(self, mem_stats: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Audits the host against official Linux Mint PC requirements and grades smoothness."""
-        mem = self.get_memory_stats()
+        mem = mem_stats if mem_stats is not None else self.get_memory_stats()
         smooth = self.get_kernel_smoothness_settings()
-        footprint = self.get_agent_process_footprint()
+        footprint = self.get_agent_process_footprint(mem_stats=mem)
 
         total_mb = mem.get("total_mb", 0)
         cores = os.cpu_count() or 1
@@ -480,37 +502,36 @@ class MemoryGuard:
             "recommendation": rec
         }
 
-    def clean_memory(self) -> Dict[str, Any]:
+    def clean_memory(self, drop_caches: bool = False) -> Dict[str, Any]:
         """
-        Frees Python runtime garbage and syncs cached OS buffers.
-        Adaptive trimming:
-        - If available RAM < 20% or usage > 85%, trims idle memory pages.
-        - Calls malloc_trim(0) via ctypes to release memory immediately back to Linux kernel.
+        Frees Python runtime garbage and returns unused heap pages via cached malloc_trim(0).
+        Kernel page-cache dropping (sync + vm.drop_caches=3) is only performed when drop_caches=True
+        to avoid I/O stalls and cold-cache slowdowns during routine operations.
         """
         collected = gc.collect()
 
-        # Release unused heap memory back to OS via glibc malloc_trim
-        try:
-            import ctypes
-            libc = ctypes.CDLL("libc.so.6")
-            libc.malloc_trim(0)
-        except Exception:
-            pass
+        # Release unused heap memory back to OS via cached glibc malloc_trim handle
+        if _LIBC is not None:
+            try:
+                _LIBC.malloc_trim(0)
+            except Exception:
+                pass
 
-        try:
-            subprocess.run(["sync"], check=True)
-        except Exception:
-            pass
-
-        try:
-            subprocess.run(["sudo", "-n", "sysctl", "-w", "vm.drop_caches=3"], capture_output=True)
-        except Exception:
-            pass
+        if drop_caches:
+            try:
+                subprocess.run(["sync"], check=True)
+            except Exception:
+                pass
+            try:
+                subprocess.run(["sudo", "-n", "sysctl", "-w", "vm.drop_caches=3"], capture_output=True)
+            except Exception:
+                pass
 
         stats = self.get_memory_stats()
         return {
             "status": "cleaned",
             "python_objects_freed": collected,
+            "caches_dropped": drop_caches,
             "current_available_mb": stats.get("available_mb", 0),
             "usage_percent": stats.get("usage_percent", 0)
         }

@@ -6,14 +6,16 @@ SSH keys, and root privileges against tampering, deletion, or hijacking.
 """
 
 import os
+import time
 import hashlib
 import json
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 AGENT_DIR = ROOT_DIR / "agent"
 TRIPWIRE_DB = AGENT_DIR / "config" / "integrity_hashes.json"
+FULL_REHASH_INTERVAL_SEC = 300.0
 
 
 class SelfDefenseGuardian:
@@ -30,17 +32,43 @@ class SelfDefenseGuardian:
 
     def __init__(self):
         self.tripwire_db = TRIPWIRE_DB
+        self._hash_cache: Dict[str, Tuple[int, int, str]] = {}
+        self._last_full_rehash: float = 0.0
+        self._baseline_cache: Dict[str, str] = {}
+        self._baseline_mtime: float = -1.0
         self._ensure_integrity_baseline()
 
-    def _hash_file(self, filepath: Path) -> str:
-        """Computes SHA-256 hash of a file."""
+    def _hash_file(self, filepath: Path, use_cache: bool = True) -> str:
+        """Computes SHA-256 hash of a file, reusing cache when (mtime_ns, size) match."""
         if not filepath.exists():
             return "FILE_MISSING"
+        key = str(filepath)
+        try:
+            st = filepath.stat()
+            if use_cache and (time.monotonic() - self._last_full_rehash) < FULL_REHASH_INTERVAL_SEC:
+                cached = self._hash_cache.get(key)
+                if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                    return cached[2]
+        except OSError:
+            return "FILE_MISSING"
+
         h = hashlib.sha256()
         with open(filepath, "rb") as f:
             while chunk := f.read(8192):
                 h.update(chunk)
-        return h.hexdigest()
+        digest = h.hexdigest()
+        self._hash_cache[key] = (st.st_mtime_ns, st.st_size, digest)
+        return digest
+
+    def _baseline_key(self, path: Path) -> str:
+        try:
+            return path.resolve().relative_to(ROOT_DIR.resolve()).as_posix()
+        except ValueError:
+            return str(path)
+
+    def _resolve_baseline_path(self, key: str) -> Path:
+        p = Path(key)
+        return p if p.is_absolute() else (ROOT_DIR / p)
 
     def _ensure_integrity_baseline(self):
         """Creates an initial cryptographic tripwire baseline if not present."""
@@ -48,28 +76,42 @@ class SelfDefenseGuardian:
             baseline = {}
             for path in self.CRITICAL_FILES:
                 if path.exists():
-                    baseline[str(path)] = self._hash_file(path)
+                    baseline[self._baseline_key(path)] = self._hash_file(path, use_cache=False)
             self.tripwire_db.parent.mkdir(parents=True, exist_ok=True)
             with open(self.tripwire_db, "w", encoding="utf-8") as f:
                 json.dump(baseline, f, indent=2)
+            self._baseline_cache = baseline
+            self._baseline_mtime = self.tripwire_db.stat().st_mtime
 
-    def verify_integrity(self) -> Dict[str, Any]:
+    def _load_baseline(self) -> Dict[str, str]:
+        mtime = self.tripwire_db.stat().st_mtime
+        if mtime != self._baseline_mtime or not self._baseline_cache:
+            with open(self.tripwire_db, "r", encoding="utf-8") as f:
+                self._baseline_cache = json.load(f)
+            self._baseline_mtime = mtime
+        return self._baseline_cache
+
+    def verify_integrity(self, force_rehash: bool = False) -> Dict[str, Any]:
         """Verifies cryptographic hashes against the verified baseline."""
         if not self.tripwire_db.exists():
             self._ensure_integrity_baseline()
 
-        with open(self.tripwire_db, "r", encoding="utf-8") as f:
-            baseline = json.load(f)
+        if force_rehash or (time.monotonic() - self._last_full_rehash) >= FULL_REHASH_INTERVAL_SEC:
+            use_cache = False
+            self._last_full_rehash = time.monotonic()
+        else:
+            use_cache = True
 
+        baseline = self._load_baseline()
         tampered_files = []
         verified_count = 0
 
         for path_str, expected_hash in baseline.items():
-            path = Path(path_str)
+            path = self._resolve_baseline_path(path_str)
             if not path.exists():
                 tampered_files.append({"file": path_str, "status": "deleted_or_missing"})
                 continue
-            current_hash = self._hash_file(path)
+            current_hash = self._hash_file(path, use_cache=use_cache)
             if current_hash != expected_hash:
                 tampered_files.append({
                     "file": path_str,
@@ -93,9 +135,12 @@ class SelfDefenseGuardian:
         baseline = {}
         for path in self.CRITICAL_FILES:
             if path.exists():
-                baseline[str(path)] = self._hash_file(path)
+                baseline[self._baseline_key(path)] = self._hash_file(path, use_cache=False)
         with open(self.tripwire_db, "w", encoding="utf-8") as f:
             json.dump(baseline, f, indent=2)
+        self._baseline_cache = baseline
+        self._baseline_mtime = self.tripwire_db.stat().st_mtime
+        self._last_full_rehash = time.monotonic()
         return {"status": "baseline_updated", "count": len(baseline)}
 
     def audit_credentials_and_privileges(self) -> Dict[str, Any]:

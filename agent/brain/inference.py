@@ -38,6 +38,33 @@ from agent.brain.goal_engine import AntigravityGoalEngine
 class AgentBrain:
     """The central intelligence coordinating perception, planning, permissions, security, self-countering, and execution."""
 
+    _RE_MARVEL_PREFIX = re.compile(r"^(aradhya|jarvis|friday|edith|vision|karen|jocasta)[,\s]+(.+)$")
+    _RE_GOAL = re.compile(r"^(?:goal|solve goal|run goal|antigravity goal|accomplish|execute goal)\s+(.+)$")
+    _RE_IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+    _RE_URL = re.compile(r"https?://[^\s]+")
+    _RE_APP_TARGET = re.compile(r"(?:app|program|process|crash of|crashed)\s+([a-zA-Z0-9_\-\.]+)")
+    _RE_MODEL_TARGET = re.compile(r"(?:to|model|ai)\s+([a-zA-Z0-9_\.\-]+)")
+    _RE_BLOCK_IP = re.compile(r"block\s+ip\s+(\d+\.\d+\.\d+\.\d+)")
+    _RE_MODALITY = re.compile(r"(?:switch|set)\s+modality\s+to\s+([a-zA-Z_]+)")
+    _RE_REMEMBER = re.compile(r"^(?:remember(?:\s+that)?|note(?:\s+that)?)\s+(.+)$", re.IGNORECASE)
+    _RE_RECALL = re.compile(r"^(?:recall|what do you remember(?:\s+about)?|memory\s+search)\s*(.*)$", re.IGNORECASE)
+    _RE_FORGET = re.compile(r"^forget\s+(.+)$", re.IGNORECASE)
+    _RE_ROUTINE_SAVE = re.compile(r"^(?:create|teach|save)\s+routine\s+([^:]+):\s*(.+)$", re.IGNORECASE)
+    _RE_ROUTINE_RUN = re.compile(r"^(?:run|execute)\s+routine\s+(.+)$", re.IGNORECASE)
+    _RE_VOLUME = re.compile(r"(?:volume|sound)\s*(?:to\s*)?(\d+)\s*%")
+    _RE_SET_VOLUME = re.compile(r"set\s*volume\s*(?:to\s*)?(\d+)")
+    _RE_BRIGHTNESS = re.compile(r"brightness\s*(?:to\s*)?(\d+)\s*%")
+    _RE_SET_BRIGHTNESS = re.compile(r"set\s*brightness\s*(?:to\s*)?(\d+)")
+    _RE_SEARCH = re.compile(r"(?:search|google|search web for)\s+(.+)")
+    _RE_OPEN_URL = re.compile(r"(?:open url|open website|browse to|go to)\s+(https?://\S+|\S+\.\S+)")
+    _RE_FETCH_URL = re.compile(r"(?:fetch|read page|get content of)\s+(https?://\S+|\S+\.\S+)")
+    _RE_OBSCURA_FETCH = re.compile(r"obscura\s+(?:fetch|read|browse)\s+(https?://\S+|\S+\.\S+)")
+    _RE_OBSCURA_SHOT = re.compile(r"obscura\s+screenshot\s+(https?://\S+|\S+\.\S+)")
+    _RE_WRITER = re.compile(r"(?:write document|open writer and type|libreoffice writer)\s+(?:saying\s+|with\s+)?(.+)")
+    _RE_LAUNCH = re.compile(r"(?:open|launch|start)\s+(chrome|firefox|terminal|calculator|vlc|libreoffice|gimp)")
+    _RE_FOCUS = re.compile(r"(?:switch to|focus|bring up)\s+(?:window\s+)?(.+)")
+    _RE_CLOSE = re.compile(r"(?:close window|close app)\s+(.+)")
+
     def __init__(self, model_path: Optional[str] = None, mode: Optional[str] = None):
         # Core Managers
         self.permissions = PermissionManager(mode=mode)
@@ -64,6 +91,8 @@ class AgentBrain:
         self.programs = ProgramController(self.gui)
 
         self.model_path = model_path
+        self._cmd_counter = 0
+        self._gc_interval = 25
         self.hardware_tier = self._detect_hardware_tier()
 
     def _detect_hardware_tier(self) -> Dict[str, Any]:
@@ -108,14 +137,14 @@ class AgentBrain:
         p = prompt.strip().lower()
 
         # Step A: Name-based Marvel Agent Invocation (e.g. "Aradhya, scan threats", "Jarvis, status")
-        marvel_prefix_match = re.match(r"^(aradhya|jarvis|friday|edith|vision|karen|jocasta)[,\s]+(.+)$", p)
+        marvel_prefix_match = self._RE_MARVEL_PREFIX.match(p)
         if marvel_prefix_match:
             invoked_persona = marvel_prefix_match.group(1)
             self.marvel.set_persona(invoked_persona)
             p = marvel_prefix_match.group(2).strip()
 
         # Step A1: Antigravity Autonomous Goal Execution Loop (/goal, solve goal, run goal)
-        goal_match = re.match(r"^(?:goal|solve goal|run goal|antigravity goal|accomplish|execute goal)\s+(.+)$", p)
+        goal_match = self._RE_GOAL.match(p)
         if goal_match or (p.startswith("goal ") and len(p) > 5):
             target_goal = goal_match.group(1).strip() if goal_match else p[5:].strip()
             goal_res = self.goal_engine.execute_goal(target_goal, prompt_cli=prompt_cli)
@@ -217,7 +246,7 @@ class AgentBrain:
 
         if any(w in p for w in ["drone strike", "orbital strike"]):
             target = "185.220.101.42"
-            m_ip = re.search(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", p)
+            m_ip = self._RE_IPV4.search(p)
             if m_ip:
                 target = m_ip.group(0)
             skill_res = self.marvel.execute_skill("edith_orbital_recon", action="drone_strike", target=target)
@@ -306,7 +335,7 @@ class AgentBrain:
         if "replica" in p or any(w in p for w in ["clone this app", "reverse engineer app", "clean room clone", "feature parity"]):
             if "recon" in p or "clone this app" in p or "reverse engineer" in p or "screens" in p:
                 target_url = "https://linear.app"
-                m_url = re.search(r"https?://[^\s]+", p)
+                m_url = self._RE_URL.search(p)
                 if m_url:
                     target_url = m_url.group(0)
                 res = self.replica.execute_skill("recon", target=target_url)
@@ -349,7 +378,7 @@ class AgentBrain:
         if any(w in p for w in ["harold", "herald", "diagnose crash", "why did it crash", "coredump", "file documents", "smart file", "organize invoices", "tailor desktop", "customize theme", "sentence math", "harold calc", "harold canvas", "harold docs", "harold sheets", "harold slides", "harold audit", "harold observe"]):
             if any(w in p for w in ["crash", "coredump", "why did it crash", "segfault", "oom"]):
                 app_target = None
-                m_app = re.search(r"(?:app|program|process|crash of|crashed)\s+([a-zA-Z0-9_\-\.]+)", p)
+                m_app = self._RE_APP_TARGET.search(p)
                 if m_app:
                     app_target = m_app.group(1)
                 res = self.harold.run_crash(target_app=app_target)
@@ -465,7 +494,7 @@ class AgentBrain:
                     target = key
                     break
             if not target:
-                m = re.search(r"(?:to|model|ai)\s+([a-zA-Z0-9_\.\-]+)", p)
+                m = self._RE_MODEL_TARGET.search(p)
                 if m:
                     target = m.group(1)
 
@@ -558,7 +587,7 @@ class AgentBrain:
                 "result": res
             }
 
-        block_ip_m = re.search(r"block\s+ip\s+(\d+\.\d+\.\d+\.\d+)", p)
+        block_ip_m = self._RE_BLOCK_IP.search(p)
         if block_ip_m:
             ip = block_ip_m.group(1)
             res = self.security.remediation.block_ip(ip)
@@ -654,7 +683,7 @@ class AgentBrain:
                 "result": res
             }
 
-        modality_m = re.search(r"(?:switch|set)\s+modality\s+to\s+([a-zA-Z_]+)", p)
+        modality_m = self._RE_MODALITY.search(p)
         if modality_m:
             target_mod = modality_m.group(1)
             res = self.interaction.set_modality(target_mod)
@@ -664,7 +693,7 @@ class AgentBrain:
             }
 
         # 3b. Persistent Neural Memory & Teachable Routines
-        rem_m = re.match(r"^(?:remember(?:\s+that)?|note(?:\s+that)?)\s+(.+)$", prompt.strip(), re.IGNORECASE)
+        rem_m = self._RE_REMEMBER.match(prompt.strip())
         if rem_m:
             res = self.neural_memory.remember(rem_m.group(1))
             return {
@@ -672,7 +701,7 @@ class AgentBrain:
                 "result": res
             }
 
-        rec_m = re.match(r"^(?:recall|what do you remember(?:\s+about)?|memory\s+search)\s*(.*)$", prompt.strip(), re.IGNORECASE)
+        rec_m = self._RE_RECALL.match(prompt.strip())
         if rec_m:
             q = rec_m.group(1).strip()
             res = self.neural_memory.recall(q)
@@ -683,7 +712,7 @@ class AgentBrain:
                 thought = f"No saved facts matched '{q}'. Recent events: {len(res['recent_events'])}."
             return {"thought": thought, "result": res}
 
-        fgt_m = re.match(r"^forget\s+(.+)$", prompt.strip(), re.IGNORECASE)
+        fgt_m = self._RE_FORGET.match(prompt.strip())
         if fgt_m:
             res = self.neural_memory.forget(fgt_m.group(1))
             return {
@@ -691,7 +720,7 @@ class AgentBrain:
                 "result": res
             }
 
-        rt_save = re.match(r"^(?:create|teach|save)\s+routine\s+([^:]+):\s*(.+)$", prompt.strip(), re.IGNORECASE)
+        rt_save = self._RE_ROUTINE_SAVE.match(prompt.strip())
         if rt_save:
             res = self.neural_memory.save_routine(rt_save.group(1), rt_save.group(2))
             return {
@@ -707,7 +736,7 @@ class AgentBrain:
                 "result": res
             }
 
-        rt_run = re.match(r"^(?:run|execute)\s+routine\s+(.+)$", prompt.strip(), re.IGNORECASE)
+        rt_run = self._RE_ROUTINE_RUN.match(prompt.strip())
         if rt_run:
             res = self.neural_memory.run_routine(
                 rt_run.group(1),
@@ -766,7 +795,7 @@ class AgentBrain:
                 return {"result": self.system.toggle_mute(state=False), "thought": "Unmuted master audio"}
             return {"result": self.system.toggle_mute(state=True), "thought": "Muted master audio"}
 
-        vol_match = re.search(r"(?:volume|sound)\s*(?:to\s*)?(\d+)\s*%", p) or re.search(r"set\s*volume\s*(?:to\s*)?(\d+)", p)
+        vol_match = self._RE_VOLUME.search(p) or self._RE_SET_VOLUME.search(p)
         if vol_match:
             val = int(vol_match.group(1))
             return {"result": self.system.set_volume(val), "thought": f"Adjusted volume to {val}%"}
@@ -775,7 +804,7 @@ class AgentBrain:
             return {"result": self.system.get_volume(), "thought": "Retrieved volume level"}
 
         # 6. Display Brightness
-        bright_match = re.search(r"brightness\s*(?:to\s*)?(\d+)\s*%", p) or re.search(r"set\s*brightness\s*(?:to\s*)?(\d+)", p)
+        bright_match = self._RE_BRIGHTNESS.search(p) or self._RE_SET_BRIGHTNESS.search(p)
         if bright_match:
             val = int(bright_match.group(1))
             return {"result": self.system.set_brightness(val), "thought": f"Adjusted screen brightness to {val}%"}
@@ -807,13 +836,40 @@ class AgentBrain:
                 return {"thought": "Safe Mode: Awaiting user approval to suspend laptop.", "permission": perm}
             return {"result": self.system.execute_power_action("suspend"), "thought": "Put laptop to sleep"}
 
-        # 10. Browser Automation
-        search_m = re.search(r"(?:search|google|search web for)\s+(.+)", p)
+        # 10. Obscura Headless Agent Browser
+        if any(w in p for w in ["obscura status", "agent browser status"]):
+            st = self.browser.get_obscura_status()
+            state = "installed" if st.get("installed") else "not installed"
+            return {"result": st, "thought": f"Obscura browser is {state} (CDP running: {st.get('cdp_running')})"}
+
+        if any(w in p for w in ["start obscura cdp", "start obscura server", "obscura serve"]):
+            res = self.browser.start_obscura_cdp(stealth=("stealth" in p))
+            return {"result": res, "thought": f"Obscura CDP server: {res.get('status')}"}
+
+        if any(w in p for w in ["stop obscura cdp", "stop obscura server"]):
+            res = self.browser.stop_obscura_cdp()
+            return {"result": res, "thought": f"Obscura CDP server: {res.get('status')}"}
+
+        obs_shot_m = self._RE_OBSCURA_SHOT.search(p)
+        if obs_shot_m:
+            url = obs_shot_m.group(1).strip()
+            out_path = f"/tmp/obscura_shot_{int(time.time())}.png"
+            res = self.browser.fetch_with_obscura(url, screenshot_path=out_path, stealth=("stealth" in p))
+            return {"result": res, "thought": f"Captured Obscura screenshot of {url}"}
+
+        obs_fetch_m = self._RE_OBSCURA_FETCH.search(p)
+        if obs_fetch_m:
+            url = obs_fetch_m.group(1).strip()
+            res = self.browser.fetch_with_obscura(url, dump="markdown", stealth=("stealth" in p))
+            return {"result": res, "thought": f"Rendered {url} via Obscura headless browser"}
+
+        # 10b. Browser Automation
+        search_m = self._RE_SEARCH.search(p)
         if search_m and not p.startswith("fetch"):
             query = search_m.group(1).strip()
             return {"result": self.browser.search_web(query), "thought": f"Searched web for '{query}' in desktop browser"}
 
-        open_url_m = re.search(r"(?:open url|open website|browse to|go to)\s+(https?://\S+|\S+\.\S+)", p)
+        open_url_m = self._RE_OPEN_URL.search(p)
         if open_url_m:
             url = open_url_m.group(1).strip()
             return {"result": self.browser.open_url_in_browser(url), "thought": f"Opened {url} in browser"}
@@ -830,7 +886,7 @@ class AgentBrain:
         if any(w in p for w in ["scroll up", "scroll page up"]):
             return {"result": self.browser.scroll_page("up"), "thought": "Scrolled webpage up"}
 
-        fetch_m = re.search(r"(?:fetch|read page|get content of)\s+(https?://\S+|\S+\.\S+)", p)
+        fetch_m = self._RE_FETCH_URL.search(p)
         if fetch_m:
             url = fetch_m.group(1).strip()
             return {"result": self.browser.fetch_page_content(url), "thought": f"Fetched content from {url}"}
@@ -846,7 +902,7 @@ class AgentBrain:
             if "fullscreen" in p:
                 return {"result": self.programs.control_vlc("fullscreen"), "thought": "Toggled VLC fullscreen"}
 
-        writer_m = re.search(r"(?:write document|open writer and type|libreoffice writer)\s+(?:saying\s+|with\s+)?(.+)", p)
+        writer_m = self._RE_WRITER.search(p)
         if writer_m:
             text = writer_m.group(1).strip()
             return {
@@ -855,7 +911,7 @@ class AgentBrain:
             }
 
         # 12. General App Launch
-        launch_m = re.search(r"(?:open|launch|start)\s+(chrome|firefox|terminal|calculator|vlc|libreoffice|gimp)", p)
+        launch_m = self._RE_LAUNCH.search(p)
         if launch_m:
             app = launch_m.group(1)
             return {"result": self.programs.launch_program(app), "thought": f"Launched application '{app}'"}
@@ -867,12 +923,12 @@ class AgentBrain:
         if p in ["list windows", "open windows", "active windows", "show windows", "running programs"]:
             return {"result": self.gui.list_windows(), "thought": "Listed open desktop windows"}
 
-        focus_m = re.search(r"(?:switch to|focus|bring up)\s+(?:window\s+)?(.+)", p)
+        focus_m = self._RE_FOCUS.search(p)
         if focus_m:
             win = focus_m.group(1).strip()
             return {"result": self.gui.focus_window(win), "thought": f"Focused window '{win}'"}
 
-        close_m = re.search(r"(?:close window|close app)\s+(.+)", p)
+        close_m = self._RE_CLOSE.search(p)
         if close_m:
             win = close_m.group(1).strip()
             return {"result": self.gui.close_window(win), "thought": f"Closed window '{win}'"}
@@ -931,7 +987,7 @@ class AgentBrain:
         if fast_res:
             elapsed = round((time.time() - start_time) * 1000, 2)
             fast_res["latency_ms"] = elapsed
-            fast_res["execution_mode"] = "deterministic_sub_millisecond"
+            fast_res.setdefault("execution_mode", "deterministic_sub_millisecond")
             fast_res["permission_mode"] = self.permissions.mode
             res = fast_res
 
@@ -942,7 +998,7 @@ class AgentBrain:
             sc_check = self.security.self_counter.record_action_and_check(cmd)
             if sc_check.get("circuit_tripped"):
                 res = {
-                    "thought": f"Safety Barrier: Shell command halted by Agent Self-Governor.",
+                    "thought": "Safety Barrier: Shell command halted by Agent Self-Governor.",
                     "circuit_breaker": sc_check,
                     "execution_mode": "self_counter_circuit_break",
                     "latency_ms": round((time.time() - start_time) * 1000, 2)
@@ -965,12 +1021,12 @@ class AgentBrain:
                         "latency_ms": round((time.time() - start_time) * 1000, 2)
                     }
 
-        # Step 3: Local SLM Reasoning Fallback
+        # Step 3: Local/Cloud Model Reasoning Fallback via ModelManager
         else:
             slm_res = self._execute_slm_reasoning(user_prompt)
             elapsed = round((time.time() - start_time) * 1000, 2)
             slm_res["latency_ms"] = elapsed
-            slm_res["execution_mode"] = "slm_autonomous_planner"
+            slm_res.setdefault("execution_mode", "slm_autonomous_planner")
             slm_res["permission_mode"] = self.permissions.mode
             res = slm_res
 
@@ -979,41 +1035,48 @@ class AgentBrain:
             p_low = user_prompt.lower()
             should_speak = speak_reply if speak_reply is not None else self.interaction.is_voice_enabled()
             if should_speak:
-                # Suppress if user is explicitly turning off voice or switching to text mode
                 if not any(w in p_low for w in ["mute", "disable voice", "silent voice", "voice off", "text mode", "switch to text", "silent mode"]):
                     self.voice.speak(res["thought"])
 
             if self.interaction.modality == "notification":
                 self.interaction.send_desktop_notification("Aradhya", res["thought"])
 
-        # Adaptive memory compaction: Release heap memory after each interaction
+        # Debounced episodic memory logging (no blocking disk write on hot path)
         if res and res.get("execution_mode") != "self_counter_circuit_break":
             self.neural_memory.log_event(user_prompt, res.get("execution_mode", "standard"))
 
-        if self.hardware_tier.get("is_nano_spec") or self.memory.get_memory_stats().get("usage_percent", 0) > 80:
-            self.memory.clean_memory()
-        else:
-            import gc
-            gc.collect()
+        # Adaptive periodic memory trimming (avoids gc/sync/drop_caches thrash per command)
+        self._cmd_counter += 1
+        if self._cmd_counter % self._gc_interval == 0:
+            mem_pct = self.memory.get_memory_stats().get("usage_percent", 0)
+            if self.hardware_tier.get("is_nano_spec") or mem_pct > 85:
+                self.memory.clean_memory(drop_caches=False)
+            else:
+                import gc
+                gc.collect()
 
         return res
 
     def _execute_slm_reasoning(self, prompt: str) -> Dict[str, Any]:
-        """Executes reasoning using local model backend or safe fallback."""
-        if shutil.which("ollama"):
-            try:
-                import urllib.request
-                req_data = json.dumps({
-                    "model": "qwen2.5-coder:1.5b",
-                    "prompt": f"You are MintPilot, an offline Linux Mint cyber-guardian and laptop controller. Request: '{prompt}'. Return JSON tool call only.",
-                    "stream": False
-                }).encode('utf-8')
-                req = urllib.request.Request("http://127.0.0.1:11434/api/generate", data=req_data, headers={'Content-Type': 'application/json'})
-                with urllib.request.urlopen(req, timeout=10) as response:
-                    res_body = json.loads(response.read().decode())
-                    return {"thought": "Evaluated via local Ollama SLM", "response": res_body.get("response", "")}
-            except Exception:
-                pass
+        """Executes reasoning through ModelManager (keep-alive cloud/local/Ollama) with safe fallback."""
+        sys_prompt = (
+            "You are MintPilot, an offline Linux Mint cyber-guardian and laptop controller. "
+            "Respond concisely with actionable steps or a JSON tool call."
+        )
+        try:
+            active = self.models.get_active_model()
+            if active.get("provider") != "offline" or active.get("id") in ("local-ollama", "custom-openai-compatible"):
+                gen = self.models.generate(prompt, system_prompt=sys_prompt)
+                if gen and gen.get("text"):
+                    return {
+                        "thought": f"Evaluated via {gen.get('model', active.get('id'))}",
+                        "response": gen["text"],
+                        "provider": gen.get("provider"),
+                        "model": gen.get("model"),
+                        "execution_type": gen.get("execution_type"),
+                    }
+        except Exception:
+            pass
 
         return {
             "thought": f"Interpreted request for laptop defense and control: '{prompt}'",
@@ -1031,16 +1094,11 @@ class AgentBrain:
         immune = posture.get("immune_summary", {})
         now_str = time.strftime("%A, %B %d, %I:%M %p")
 
-        # Battery check if available
-        battery_pct = 100
-        power_str = "connected to AC power"
-        try:
-            bat = subprocess.run(["cat", "/sys/class/power_supply/BAT0/capacity"], capture_output=True, text=True)
-            if bat.returncode == 0 and bat.stdout.strip():
-                battery_pct = int(bat.stdout.strip())
-                power_str = f"battery at {battery_pct}%"
-        except Exception:
-            pass
+        # Direct sysfs battery read (no subprocess fork)
+        bat_status = self.system.get_battery_status()
+        bat_pct = bat_status.get("percentage", "100%")
+        bat_state = bat_status.get("state", "AC")
+        power_str = "connected to AC power" if bat_state == "AC" else f"battery at {bat_pct} ({bat_state})"
 
         ram_free_mb = mem.get("available_mb", 2048)
         ram_used_pct = mem.get("usage_percent", 45)

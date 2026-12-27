@@ -10,7 +10,8 @@ Enables end-to-end autonomous multi-step problem solving, modeled on Google Anti
 
 import json
 import time
-from typing import Dict, Any, List, Optional
+from collections import deque
+from typing import Dict, Any, List, Optional, Deque
 
 
 class Milestone:
@@ -50,7 +51,7 @@ class AntigravityGoalEngine:
 
     def __init__(self, brain):
         self.brain = brain
-        self.active_goals: List[Dict[str, Any]] = []
+        self.active_goals: Deque[Dict[str, Any]] = deque(maxlen=50)
 
     def plan_goal(self, goal_prompt: str) -> List[Milestone]:
         """Decomposes a high-level natural language goal into atomic milestones."""

@@ -25,6 +25,8 @@ class StarkSFXEngine:
     def __init__(self, enabled: bool = True):
         self.enabled = enabled
         self._player = self._detect_player()
+        self._wav_cache: dict[str, bytes] = {}
+        self._cache_lock = threading.Lock()
 
     def _detect_player(self) -> str:
         """Finds available system audio player (paplay > pw-play > aplay)."""
@@ -33,14 +35,33 @@ class StarkSFXEngine:
                 return player
         return ""
 
+    def _get_cached_wav(self, key: str, builder) -> bytes:
+        with self._cache_lock:
+            wav_data = self._wav_cache.get(key)
+            if wav_data is None:
+                wav_data = self._create_wav_buffer(builder())
+                self._wav_cache[key] = wav_data
+            return wav_data
+
     def _play_wav_bytes(self, wav_data: bytes, async_play: bool = True):
-        """Writes WAV bytes to temporary file and plays via detected system player."""
+        """Plays WAV bytes via player stdin when supported, falling back to a temp file."""
         if not self.enabled or not self._player:
             return
 
         def _worker():
             tmp_path = None
             try:
+                if self._player in ("aplay", "pw-play", "paplay"):
+                    cmd = [self._player, "-"] if self._player in ("aplay", "pw-play") else [self._player]
+                    proc = subprocess.run(
+                        cmd,
+                        input=wav_data,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                    if proc.returncode == 0:
+                        return
                 with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
                     f.write(wav_data)
                     tmp_path = f.name
@@ -60,8 +81,7 @@ class StarkSFXEngine:
                         pass
 
         if async_play:
-            t = threading.Thread(target=_worker, daemon=True)
-            t.start()
+            threading.Thread(target=_worker, daemon=True).start()
         else:
             _worker()
 
@@ -74,75 +94,53 @@ class StarkSFXEngine:
             wf.setnchannels(1)  # Mono
             wf.setsampwidth(2)  # 16-bit
             wf.setframerate(self.SAMPLE_RATE)
-            packed = bytearray()
-            for s in samples:
-                val = max(-1.0, min(1.0, s))
-                int_val = int(val * 32767.0)
-                packed.extend(struct.pack("<h", int_val))
-            wf.writeframes(packed)
+            ints = [int(max(-1.0, min(1.0, s)) * 32767.0) for s in samples]
+            wf.writeframes(struct.pack(f"<{len(ints)}h", *ints))
         return buf.getvalue()
 
-    def play_repulsor_charge(self, async_play: bool = True):
-        """Synthesizes rising repulsor energy charge: 300Hz -> 1800Hz with harmonic hum."""
+    def _build_repulsor_charge(self) -> list[float]:
         duration = 0.55
         total_samples = int(self.SAMPLE_RATE * duration)
         samples = []
-
         phase = 0.0
         for i in range(total_samples):
             t = i / self.SAMPLE_RATE
             progress = t / duration
-
-            # Frequency ramps up exponentially
             freq = 300.0 * (6.0 ** progress)
             phase += 2.0 * math.pi * freq / self.SAMPLE_RATE
-
-            # Envelope: rise quickly and sustain
             env = min(1.0, t * 15.0) * (0.8 + 0.2 * progress)
+            samples.append((0.7 * math.sin(phase) + 0.2 * math.sin(phase * 2.0) + 0.1 * math.sin(phase * 3.0)) * env)
+        return samples
 
-            sample = (
-                0.7 * math.sin(phase)
-                + 0.2 * math.sin(phase * 2.0)
-                + 0.1 * math.sin(phase * 3.0)
-            ) * env
+    def play_repulsor_charge(self, async_play: bool = True):
+        """Synthesizes rising repulsor energy charge: 300Hz -> 1800Hz with harmonic hum (cached)."""
+        self._play_wav_bytes(self._get_cached_wav("repulsor", self._build_repulsor_charge), async_play)
 
-            samples.append(sample)
-
-        self._play_wav_bytes(self._create_wav_buffer(samples), async_play)
-
-    def play_target_lock(self, async_play: bool = True):
-        """Synthesizes high-frequency targeting chirps (2600Hz -> 3400Hz)."""
+    def _build_target_lock(self) -> list[float]:
         duration = 0.22
         total_samples = int(self.SAMPLE_RATE * duration)
         samples = []
-
         for i in range(total_samples):
             t = i / self.SAMPLE_RATE
             if t < 0.08:
-                env = math.exp(-t * 25.0)
-                sample = math.sin(2.0 * math.pi * 2600.0 * t) * env
+                sample = math.sin(2.0 * math.pi * 2600.0 * t) * math.exp(-t * 25.0)
             elif t < 0.11:
                 sample = 0.0
             else:
                 t2 = t - 0.11
-                env = math.exp(-t2 * 20.0)
-                sample = math.sin(2.0 * math.pi * 3400.0 * t2) * env
+                sample = math.sin(2.0 * math.pi * 3400.0 * t2) * math.exp(-t2 * 20.0)
             samples.append(sample * 0.85)
+        return samples
 
-        self._play_wav_bytes(self._create_wav_buffer(samples), async_play)
+    def play_target_lock(self, async_play: bool = True):
+        """Synthesizes high-frequency targeting chirps (2600Hz -> 3400Hz, cached)."""
+        self._play_wav_bytes(self._get_cached_wav("lock", self._build_target_lock), async_play)
 
-    def play_comms_chime(self, async_play: bool = True):
-        """Synthesizes J.A.R.V.I.S. / F.R.I.D.A.Y. comms chime (C5-E5-G5 arpeggio)."""
+    def _build_comms_chime(self) -> list[float]:
         duration = 0.40
         total_samples = int(self.SAMPLE_RATE * duration)
         samples = [0.0] * total_samples
-
-        notes = [
-            (523.25, 0.00, 0.25),  # C5
-            (659.25, 0.08, 0.25),  # E5
-            (783.99, 0.16, 0.24),  # G5
-        ]
-
+        notes = [(523.25, 0.00, 0.25), (659.25, 0.08, 0.25), (783.99, 0.16, 0.24)]
         for freq, start_t, note_dur in notes:
             start_idx = int(start_t * self.SAMPLE_RATE)
             dur_samples = int(note_dur * self.SAMPLE_RATE)
@@ -150,47 +148,47 @@ class StarkSFXEngine:
                 idx = start_idx + j
                 if idx < total_samples:
                     t_note = j / self.SAMPLE_RATE
-                    env = math.exp(-t_note * 12.0)
-                    samples[idx] += 0.3 * math.sin(2.0 * math.pi * freq * t_note) * env
+                    samples[idx] += 0.3 * math.sin(2.0 * math.pi * freq * t_note) * math.exp(-t_note * 12.0)
+        return samples
 
-        self._play_wav_bytes(self._create_wav_buffer(samples), async_play)
+    def play_comms_chime(self, async_play: bool = True):
+        """Synthesizes J.A.R.V.I.S. / F.R.I.D.A.Y. comms chime (C5-E5-G5 arpeggio, cached)."""
+        self._play_wav_bytes(self._get_cached_wav("chime", self._build_comms_chime), async_play)
 
-    def play_threat_neutralized(self, async_play: bool = True):
-        """Synthesizes tactical confirmation tone: descending frequency followed by low punch."""
+    def _build_threat_neutralized(self) -> list[float]:
         duration = 0.35
         total_samples = int(self.SAMPLE_RATE * duration)
         samples = []
-
         phase = 0.0
         for i in range(total_samples):
             t = i / self.SAMPLE_RATE
             if t < 0.20:
                 freq = 1400.0 - (900.0 * (t / 0.20))
                 phase += 2.0 * math.pi * freq / self.SAMPLE_RATE
-                env = 1.0 - (t / 0.20) * 0.4
-                sample = math.sin(phase) * env * 0.7
+                samples.append(math.sin(phase) * (1.0 - (t / 0.20) * 0.4) * 0.7)
             else:
                 t2 = t - 0.20
-                env = math.exp(-t2 * 18.0)
-                sample = math.sin(2.0 * math.pi * 260.0 * t2) * env * 0.9
-            samples.append(sample)
+                samples.append(math.sin(2.0 * math.pi * 260.0 * t2) * math.exp(-t2 * 18.0) * 0.9)
+        return samples
 
-        self._play_wav_bytes(self._create_wav_buffer(samples), async_play)
+    def play_threat_neutralized(self, async_play: bool = True):
+        """Synthesizes tactical confirmation tone (cached)."""
+        self._play_wav_bytes(self._get_cached_wav("neutralized", self._build_threat_neutralized), async_play)
 
-    def play_alarm_klaxon(self, async_play: bool = True):
-        """Synthesizes emergency DEFCON / warning klaxon pulse."""
+    def _build_alarm_klaxon(self) -> list[float]:
         duration = 0.32
         total_samples = int(self.SAMPLE_RATE * duration)
         samples = []
-
         for i in range(total_samples):
             t = i / self.SAMPLE_RATE
             freq = 880.0 if (t % 0.16) < 0.08 else 660.0
             env = 0.8 * (0.5 + 0.5 * math.sin(2.0 * math.pi * 12.0 * t))
-            sample = math.sin(2.0 * math.pi * freq * t) * env
-            samples.append(sample)
+            samples.append(math.sin(2.0 * math.pi * freq * t) * env)
+        return samples
 
-        self._play_wav_bytes(self._create_wav_buffer(samples), async_play)
+    def play_alarm_klaxon(self, async_play: bool = True):
+        """Synthesizes emergency DEFCON / warning klaxon pulse (cached)."""
+        self._play_wav_bytes(self._get_cached_wav("alarm", self._build_alarm_klaxon), async_play)
 
     def play_by_name(self, name: str, async_play: bool = True):
         """Dispatches sound effect by identifier."""

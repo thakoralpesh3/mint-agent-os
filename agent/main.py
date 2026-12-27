@@ -32,11 +32,11 @@ SOCKET_PATH = "/tmp/mint_agent.sock"
 class AgentDaemon:
     def __init__(self):
         self.brain = AgentBrain()
-        self.tray = MintTrayApplet()
+        self.tray = MintTrayApplet(brain=self.brain)
 
     def start_webui(self):
-        """Starts embedded Open WebUI server in a background thread."""
-        t = threading.Thread(target=run_webui_server, daemon=True)
+        """Starts embedded Open WebUI server in a background thread sharing the daemon brain."""
+        t = threading.Thread(target=run_webui_server, kwargs={"brain": self.brain}, daemon=True)
         t.start()
 
     def start_socket_server(self):
@@ -46,20 +46,45 @@ class AgentDaemon:
 
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(SOCKET_PATH)
-        server.listen(5)
-        os.chmod(SOCKET_PATH, 0o777)
+        server.listen(16)
+        os.chmod(SOCKET_PATH, 0o600)
+
+        def _handle_conn(conn: socket.socket):
+            try:
+                conn.settimeout(5.0)
+                chunks = []
+                total = 0
+                max_bytes = 256 * 1024
+                while total < max_bytes:
+                    chunk = conn.recv(8192)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if len(chunk) < 8192:
+                        break
+                data = b"".join(chunks).decode("utf-8", errors="ignore").strip()
+                if data:
+                    req = json.loads(data)
+                    prompt = req.get("prompt", "")
+                    res = self.brain.process_command(prompt)
+                    conn.sendall(json.dumps(res).encode("utf-8"))
+            except Exception as exc:
+                try:
+                    conn.sendall(json.dumps({"status": "failed", "error": str(exc)}).encode("utf-8"))
+                except Exception:
+                    pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
         def listen_loop():
             while True:
                 try:
                     conn, _ = server.accept()
-                    data = conn.recv(4096).decode('utf-8')
-                    if data:
-                        req = json.loads(data)
-                        prompt = req.get("prompt", "")
-                        res = self.brain.process_command(prompt)
-                        conn.sendall(json.dumps(res).encode('utf-8'))
-                    conn.close()
+                    threading.Thread(target=_handle_conn, args=(conn,), daemon=True).start()
                 except Exception:
                     pass
 

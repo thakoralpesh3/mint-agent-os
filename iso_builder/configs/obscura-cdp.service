@@ -1,0 +1,19 @@
+[Unit]
+Description=Obscura Headless Browser CDP Server for MintPilot AI Agents
+After=network.target
+
+[Service]
+Type=simple
+User=mint
+ExecStart=/usr/local/bin/obscura serve --port 9222 --workers 1 --stealth
+Restart=on-failure
+RestartSec=5
+Nice=10
+IOSchedulingClass=idle
+MemoryHigh=192M
+MemoryMax=384M
+CPUQuota=50%
+TasksMax=64
+
+[Install]
+WantedBy=default.target

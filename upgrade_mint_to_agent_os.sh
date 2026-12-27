@@ -141,6 +141,7 @@ if [ -d "$SCRIPT_SOURCE_DIR/agent" ]; then
   echo "Copying files from local repository ($SCRIPT_SOURCE_DIR)..."
   cp -rf "$SCRIPT_SOURCE_DIR/agent" "$INSTALL_DIR/"
   cp -rf "$SCRIPT_SOURCE_DIR/iso_builder" "$INSTALL_DIR/" || true
+  cp -rf "$SCRIPT_SOURCE_DIR/scripts" "$INSTALL_DIR/" || true
   cp -rf "$SCRIPT_SOURCE_DIR/README.md" "$INSTALL_DIR/" || true
 else
   echo "Cloning latest MintPilot Agent OS from GitHub..."
@@ -149,6 +150,13 @@ else
   else
     git clone https://github.com/thakoralpesh3/mint-agent-os.git "$INSTALL_DIR"
   fi
+fi
+
+# Install Obscura Rust headless browser for AI agents (no Chromium needed)
+if [ -f "$INSTALL_DIR/scripts/install_obscura.sh" ]; then
+  chmod +x "$INSTALL_DIR/scripts/install_obscura.sh"
+  echo -e "\n${BLUE}🌐 Installing Obscura Headless Browser for AI Agents...${RESET}"
+  "$INSTALL_DIR/scripts/install_obscura.sh" --stealth || echo -e "${YELLOW}[WARNING] Obscura download skipped (offline or unavailable). Re-run /opt/mint-agent/scripts/install_obscura.sh --stealth later.${RESET}"
 fi
 
 # Ensure user permissions
@@ -216,17 +224,24 @@ ExecStart=/usr/bin/python3 ${INSTALL_DIR}/agent/webui/server.py 8888
 Restart=always
 RestartSec=5
 Nice=10
-IOSchedulingClass=best-effort
-IOSchedulingPriority=7
+IOSchedulingClass=idle
+MemoryHigh=128M
+MemoryMax=256M
+CPUQuota=40%
+TasksMax=64
 
 [Install]
 WantedBy=multi-user.target
 SERVICE_EOF
 
+if [ -f "$INSTALL_DIR/iso_builder/configs/obscura-cdp.service" ]; then
+  sed "s/^User=mint$/User=${TARGET_USER}/" "$INSTALL_DIR/iso_builder/configs/obscura-cdp.service" > /etc/systemd/system/obscura-cdp.service
+fi
+
 systemctl daemon-reload
 systemctl enable mint-agent.service || true
 systemctl restart mint-agent.service || true
-echo -e "${GREEN}✓ mint-agent.service registered with Nice=10 background priority and started.${RESET}"
+echo -e "${GREEN}✓ mint-agent.service registered with Nice=10 and cgroup limits and started.${RESET}"
 
 # Desktop Applications Launchers
 APPLICATIONS_DIR="/usr/share/applications"

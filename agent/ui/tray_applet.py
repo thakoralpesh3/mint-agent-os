@@ -6,8 +6,11 @@ Turbo/Safe mode toggle, and one-click WebUI launcher.
 """
 
 import sys
+import time
+import threading
 import subprocess
 from pathlib import Path
+from typing import Optional
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT_DIR))
@@ -20,14 +23,46 @@ from agent.brain.inference import AgentBrain
 
 
 class MintTrayApplet:
-    def __init__(self):
-        self.brain = AgentBrain()
+    def __init__(self, brain: Optional[AgentBrain] = None):
+        self.brain = brain if brain is not None else AgentBrain()
+        self._telemetry_cache = {
+            "ts": 0.0,
+            "bat_pct": "100%",
+            "bat_state": "AC",
+            "ram_pct": 0,
+            "ram_free_mb": 0,
+        }
+        self._refresh_inflight = False
         self.status_icon = Gtk.StatusIcon()
         self.status_icon.set_from_icon_name("system-run")
         self.update_tooltip()
 
         self.status_icon.connect("activate", self._on_left_click)
         self.status_icon.connect("popup-menu", self._on_right_click)
+        self._refresh_telemetry_async()
+
+    def _refresh_telemetry_async(self):
+        if self._refresh_inflight:
+            return
+        self._refresh_inflight = True
+
+        def _worker():
+            try:
+                bat = self.brain.system.get_battery_status()
+                mem_stats = self.brain.memory.get_memory_stats()
+                self._telemetry_cache = {
+                    "ts": time.monotonic(),
+                    "bat_pct": bat.get("percentage", "100%"),
+                    "bat_state": bat.get("state", "AC"),
+                    "ram_pct": mem_stats.get("usage_percent", 0),
+                    "ram_free_mb": mem_stats.get("available_mb", 0),
+                }
+            except Exception:
+                pass
+            finally:
+                self._refresh_inflight = False
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def update_tooltip(self):
         mode_str = "TURBO" if self.brain.permissions.is_turbo() else "SAFE"
@@ -48,8 +83,12 @@ class MintTrayApplet:
         self.brain.permissions.set_mode(next_mode)
         self.update_tooltip()
 
-    def _on_right_click(self, icon, button, time):
+    def _on_right_click(self, icon, button, event_time):
         """Displays quick action context menu on right click."""
+        if (time.monotonic() - self._telemetry_cache["ts"]) > 3.0:
+            self._refresh_telemetry_async()
+        cache = self._telemetry_cache
+
         menu = Gtk.Menu()
 
         # Item 1: Open HUD
@@ -87,17 +126,12 @@ class MintTrayApplet:
 
         menu.append(Gtk.SeparatorMenuItem())
 
-        # Item 5: Battery Status
-        bat = self.brain.system.get_battery_status()
-        bat_pct = bat.get("percentage", "100%")
-        bat_state = bat.get("state", "AC")
-        bat_item = Gtk.MenuItem(label=f"⚡ Battery: {bat_pct} ({bat_state})")
+        # Item 5: Battery Status (cached, refreshed asynchronously)
+        bat_item = Gtk.MenuItem(label=f"⚡ Battery: {cache['bat_pct']} ({cache['bat_state']})")
         menu.append(bat_item)
 
-        # Item 6: Hardware Health
-        mem_stats = self.brain.memory.get_memory_stats()
-        ram_pct = mem_stats.get("usage_percent", 0)
-        hw_item = Gtk.MenuItem(label=f"📊 RAM Usage: {ram_pct}% ({mem_stats.get('available_mb', 0)}MB free)")
+        # Item 6: Hardware Health (cached, refreshed asynchronously)
+        hw_item = Gtk.MenuItem(label=f"📊 RAM Usage: {cache['ram_pct']}% ({cache['ram_free_mb']}MB free)")
         menu.append(hw_item)
 
         menu.append(Gtk.SeparatorMenuItem())

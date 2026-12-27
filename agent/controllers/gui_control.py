@@ -7,6 +7,7 @@ input, shortcuts, and UI element inspection via AT-SPI & xdotool.
 
 import re
 import shutil
+import threading
 import subprocess
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -17,6 +18,36 @@ class GUIController:
     def __init__(self):
         self._has_xdotool = shutil.which("xdotool") is not None
         self._has_wmctrl = shutil.which("wmctrl") is not None
+        self._xdotool_proc: Optional[subprocess.Popen] = None
+        self._xdotool_lock = threading.Lock()
+
+    def _send_xdotool(self, command_line: str) -> bool:
+        """Sends a command to a persistent `xdotool -` process to avoid per-event fork overhead."""
+        if not self._has_xdotool:
+            return False
+        with self._xdotool_lock:
+            for _ in range(2):
+                if self._xdotool_proc is None or self._xdotool_proc.poll() is not None:
+                    self._xdotool_proc = subprocess.Popen(
+                        ["xdotool", "-"],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        bufsize=1,
+                    )
+                try:
+                    assert self._xdotool_proc.stdin is not None
+                    self._xdotool_proc.stdin.write(command_line.rstrip("\n") + "\n")
+                    self._xdotool_proc.stdin.flush()
+                    return True
+                except (BrokenPipeError, OSError):
+                    try:
+                        self._xdotool_proc.kill()
+                    except Exception:
+                        pass
+                    self._xdotool_proc = None
+        return False
 
     # ==================== WINDOW MANAGEMENT ====================
 
@@ -57,7 +88,7 @@ class GUIController:
         try:
             subprocess.run(["wmctrl", "-a", query], check=True, capture_output=True)
             return {"status": "success", "focused": query}
-        except subprocess.CalledProcessError as e:
+        except subprocess.CalledProcessError:
             return {"status": "failed", "error": f"Window matching '{query}' not found"}
 
     def close_window(self, query: str) -> Dict[str, Any]:
@@ -85,8 +116,7 @@ class GUIController:
 
     def minimize_all_show_desktop(self) -> Dict[str, Any]:
         """Shows desktop by toggling minimization on all windows."""
-        if self._has_xdotool:
-            subprocess.run(["xdotool", "key", "super+d"], check=True)
+        if self._send_xdotool("key super+d"):
             return {"status": "success", "action": "show_desktop"}
         return {"error": "xdotool not available"}
 
@@ -112,8 +142,9 @@ class GUIController:
         if not self._has_xdotool:
             return {"error": "xdotool not installed"}
         try:
-            subprocess.run(["xdotool", "mousemove", str(int(x)), str(int(y))], check=True)
-            return {"status": "success", "moved_to": {"x": x, "y": y}}
+            if self._send_xdotool(f"mousemove {int(x)} {int(y)}"):
+                return {"status": "success", "moved_to": {"x": x, "y": y}}
+            return {"error": "xdotool pipe unavailable", "status": "failed"}
         except Exception as e:
             return {"error": str(e), "status": "failed"}
 
@@ -122,8 +153,9 @@ class GUIController:
         if not self._has_xdotool:
             return {"error": "xdotool not installed"}
         try:
-            subprocess.run(["xdotool", "mousemove_relative", "--", str(int(dx)), str(int(dy))], check=True)
-            return {"status": "success", "delta": {"dx": dx, "dy": dy}}
+            if self._send_xdotool(f"mousemove_relative -- {int(dx)} {int(dy)}"):
+                return {"status": "success", "delta": {"dx": dx, "dy": dy}}
+            return {"error": "xdotool pipe unavailable", "status": "failed"}
         except Exception as e:
             return {"error": str(e), "status": "failed"}
 
@@ -133,8 +165,9 @@ class GUIController:
             return {"error": "xdotool not installed"}
         try:
             btn = 4 if direction.lower() == "up" else 5
-            subprocess.run(["xdotool", "click", "--repeat", str(max(1, clicks)), str(btn)], check=True)
-            return {"status": "success", "scrolled": direction, "clicks": clicks}
+            if self._send_xdotool(f"click --repeat {max(1, int(clicks))} {btn}"):
+                return {"status": "success", "scrolled": direction, "clicks": clicks}
+            return {"error": "xdotool pipe unavailable", "status": "failed"}
         except Exception as e:
             return {"error": str(e), "status": "failed"}
 
@@ -147,30 +180,28 @@ class GUIController:
         if not self._has_xdotool:
             return {"error": "xdotool not installed"}
         try:
-            cmd = ["xdotool"]
+            parts = []
             if x is not None and y is not None:
-                cmd.extend(["mousemove", str(int(x)), str(int(y))])
-
+                parts.append(f"mousemove {int(x)} {int(y)}")
             if clicks == 2:
-                cmd.extend(["click", "--repeat", "2", "--delay", "50", str(button)])
+                parts.append(f"click --repeat 2 --delay 50 {int(button)}")
             else:
-                cmd.extend(["click", str(button)])
-
-            subprocess.run(cmd, check=True)
-            return {"status": "success", "clicked": {"x": x, "y": y, "button": button, "repeat": clicks}}
+                parts.append(f"click {int(button)}")
+            if self._send_xdotool(" ".join(parts)):
+                return {"status": "success", "clicked": {"x": x, "y": y, "button": button, "repeat": clicks}}
+            return {"error": "xdotool pipe unavailable", "status": "failed"}
         except Exception as e:
             return {"error": str(e), "status": "failed"}
 
     def drag(self, start_x: int, start_y: int, end_x: int, end_y: int) -> Dict[str, Any]:
-        """Drags mouse from (start_x, start_y) to (end_x, end_y)."""
+        """Drags mouse from (start_x, start_y) to (end_x, end_y) in a single batched xdotool command."""
         if not self._has_xdotool:
             return {"error": "xdotool not installed"}
         try:
-            subprocess.run(["xdotool", "mousemove", str(start_x), str(start_y)], check=True)
-            subprocess.run(["xdotool", "mousedown", "1"], check=True)
-            subprocess.run(["xdotool", "mousemove", str(end_x), str(end_y)], check=True)
-            subprocess.run(["xdotool", "mouseup", "1"], check=True)
-            return {"status": "success", "dragged": {"from": [start_x, start_y], "to": [end_x, end_y]}}
+            cmd = f"mousemove {int(start_x)} {int(start_y)} mousedown 1 mousemove {int(end_x)} {int(end_y)} mouseup 1"
+            if self._send_xdotool(cmd):
+                return {"status": "success", "dragged": {"from": [start_x, start_y], "to": [end_x, end_y]}}
+            return {"error": "xdotool pipe unavailable", "status": "failed"}
         except Exception as e:
             return {"error": str(e), "status": "failed"}
 

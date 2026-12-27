@@ -11,11 +11,14 @@ import sys
 import json
 import time
 import shutil
+import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, Any, Optional
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+UPDATE_CACHE_TTL_SEC = 300.0
 
 
 class OSUpdater:
@@ -27,6 +30,9 @@ class OSUpdater:
     def __init__(self, repo_dir: Optional[Path] = None):
         self.repo_dir = repo_dir or ROOT_DIR
         self._has_git = shutil.which("git") is not None
+        self._cache_lock = threading.Lock()
+        self._summary_cache: Optional[Dict[str, Any]] = None
+        self._summary_cache_ts: float = 0.0
 
     def get_version_info(self) -> Dict[str, Any]:
         """Returns local version metadata, commit hash, and timestamp."""
@@ -178,9 +184,14 @@ class OSUpdater:
             try:
                 from agent.security.self_defense import SelfDefenseGuardian
                 guardian = SelfDefenseGuardian()
-                guardian.generate_baseline()
+                guardian.update_integrity_baseline()
             except Exception:
                 pass
+
+            # Invalidate update summary cache after upgrade
+            with self._cache_lock:
+                self._summary_cache = None
+                self._summary_cache_ts = 0.0
 
             # 3. Reload systemd service if active
             reloaded_service = False
@@ -233,18 +244,73 @@ class OSUpdater:
         except Exception as e:
             return {"status": "failed", "error": str(e)}
 
-    def get_software_updates_summary(self) -> Dict[str, Any]:
+    def _check_mint_updates(self) -> Dict[str, Any]:
+        if not shutil.which("mintupdate-cli"):
+            return {"available": False, "count": 0, "packages": []}
+        try:
+            proc = subprocess.run(
+                ["mintupdate-cli", "list"],
+                capture_output=True,
+                text=True,
+                timeout=10
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+                return {
+                    "available": len(lines) > 0,
+                    "count": len(lines),
+                    "packages": lines[:10]
+                }
+        except Exception:
+            pass
+        return {"available": False, "count": 0, "packages": []}
+
+    def _check_flatpak_updates(self) -> Dict[str, Any]:
+        if not shutil.which("flatpak"):
+            return {"available": False, "count": 0, "packages": []}
+        try:
+            proc = subprocess.run(
+                ["flatpak", "remote-ls", "--updates"],
+                capture_output=True,
+                text=True,
+                timeout=8
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                f_lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
+                return {
+                    "available": len(f_lines) > 0,
+                    "count": len(f_lines),
+                    "packages": f_lines[:10]
+                }
+        except Exception:
+            pass
+        return {"available": False, "count": 0, "packages": []}
+
+    def get_software_updates_summary(self, force_refresh: bool = False) -> Dict[str, Any]:
         """
-        Checks updates across all layers:
+        Checks updates concurrently across all layers with TTL caching:
         1. Aradhya Agent OS (GitHub commits)
         2. Linux Mint System & APT packages (mintupdate-cli / apt)
         3. Flatpak packages (mintinstall backend)
         4. Open WebUI / AI models
         """
+        now = time.monotonic()
+        with self._cache_lock:
+            if not force_refresh and self._summary_cache is not None and (now - self._summary_cache_ts) < UPDATE_CACHE_TTL_SEC:
+                return self._summary_cache
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_agent = pool.submit(self.check_for_updates)
+            f_mint = pool.submit(self._check_mint_updates)
+            f_flatpak = pool.submit(self._check_flatpak_updates)
+            agent_res = f_agent.result()
+            mint_res = f_mint.result()
+            flatpak_res = f_flatpak.result()
+
         summary = {
-            "agent_os": self.check_for_updates(),
-            "mint_updates": {"available": False, "count": 0, "packages": []},
-            "flatpak_updates": {"available": False, "count": 0, "packages": []},
+            "agent_os": agent_res,
+            "mint_updates": mint_res,
+            "flatpak_updates": flatpak_res,
             "openwebui": {
                 "version": "1.0.0-embedded",
                 "type": "native-embedded",
@@ -253,45 +319,9 @@ class OSUpdater:
                 "update_method": "agent_os"
             }
         }
-
-        # Check mintupdate-cli / apt
-        if shutil.which("mintupdate-cli"):
-            try:
-                proc = subprocess.run(
-                    ["mintupdate-cli", "list"],
-                    capture_output=True,
-                    text=True,
-                    timeout=10
-                )
-                if proc.returncode == 0 and proc.stdout.strip():
-                    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-                    summary["mint_updates"] = {
-                        "available": len(lines) > 0,
-                        "count": len(lines),
-                        "packages": lines[:10]
-                    }
-            except Exception:
-                pass
-
-        # Check flatpaks
-        if shutil.which("flatpak"):
-            try:
-                proc = subprocess.run(
-                    ["flatpak", "remote-ls", "--updates"],
-                    capture_output=True,
-                    text=True,
-                    timeout=8
-                )
-                if proc.returncode == 0 and proc.stdout.strip():
-                    f_lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
-                    summary["flatpak_updates"] = {
-                        "available": len(f_lines) > 0,
-                        "count": len(f_lines),
-                        "packages": f_lines[:10]
-                    }
-            except Exception:
-                pass
-
+        with self._cache_lock:
+            self._summary_cache = summary
+            self._summary_cache_ts = time.monotonic()
         return summary
 
     def update_all_items(self, include_system: bool = False) -> Dict[str, Any]:

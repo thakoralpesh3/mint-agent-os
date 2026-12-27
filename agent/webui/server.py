@@ -11,11 +11,14 @@ Lightweight (<25MB RAM), fully offline HTTP server providing:
 
 import os
 import sys
+import gzip
 import json
 import time
+import hashlib
+import threading
 from pathlib import Path
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlparse, parse_qs
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT_DIR))
@@ -25,6 +28,48 @@ from agent.remote.remote_manager import remote_manager
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CONFIG_PATH = ROOT_DIR / "agent" / "config" / "settings.json"
+
+_STATIC_CACHE: dict = {}
+_STATIC_LOCK = threading.Lock()
+_TTL_CACHE: dict = {}
+_TTL_LOCK = threading.Lock()
+
+
+def _get_static_asset(file_path: Path):
+    """Returns (raw_bytes, gz_bytes, etag, mtime_ns) cached in memory."""
+    st = file_path.stat()
+    key = str(file_path)
+    with _STATIC_LOCK:
+        cached = _STATIC_CACHE.get(key)
+        if cached and cached["mtime_ns"] == st.st_mtime_ns and cached["size"] == st.st_size:
+            return cached
+        raw = file_path.read_bytes()
+        gz = gzip.compress(raw, compresslevel=6)
+        etag = f'"{hashlib.md5(raw).hexdigest()}"'
+        entry = {"raw": raw, "gz": gz, "etag": etag, "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+        _STATIC_CACHE[key] = entry
+        return entry
+
+
+def _ttl_cached(key: str, ttl_sec: float, producer):
+    now = time.monotonic()
+    with _TTL_LOCK:
+        hit = _TTL_CACHE.get(key)
+        if hit and (now - hit[0]) < ttl_sec:
+            return hit[1]
+    val = producer()
+    with _TTL_LOCK:
+        _TTL_CACHE[key] = (time.monotonic(), val)
+    return val
+
+
+def _invalidate_ttl_cache(prefix: str = ""):
+    with _TTL_LOCK:
+        if not prefix:
+            _TTL_CACHE.clear()
+        else:
+            for k in [k for k in _TTL_CACHE if k.startswith(prefix)]:
+                _TTL_CACHE.pop(k, None)
 
 
 class WebUIRequestHandler(BaseHTTPRequestHandler):
@@ -55,7 +100,6 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
         # 2. Query param: ?token=<token>
         parsed = urlparse(self.path)
         if "token=" in parsed.query:
-            from urllib.parse import parse_qs
             qs = parse_qs(parsed.query)
             token = qs.get("token", [""])[0]
             if remote_manager.verify_token(token):
@@ -73,10 +117,39 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
 
         return False
 
+    def _send_static_html(self, file_path: Path, missing_msg: str):
+        if not file_path.exists():
+            self._send_json({"error": missing_msg}, 404)
+            return
+        asset = _get_static_asset(file_path)
+        if self.headers.get("If-None-Match") == asset["etag"]:
+            self.send_response(304)
+            self.send_header("ETag", asset["etag"])
+            self.end_headers()
+            return
+        accept_enc = self.headers.get("Accept-Encoding", "")
+        use_gz = "gzip" in accept_enc and len(asset["gz"]) < len(asset["raw"])
+        payload = asset["gz"] if use_gz else asset["raw"]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("ETag", asset["etag"])
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
     def _send_json(self, data: dict, status: int = 200):
-        body = json.dumps(data).encode("utf-8")
+        body = json.dumps(data, separators=(",", ":")).encode("utf-8")
+        accept_enc = self.headers.get("Accept-Encoding", "")
+        use_gz = "gzip" in accept_enc and len(body) > 1024
+        if use_gz:
+            body = gzip.compress(body, compresslevel=5)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if use_gz:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
@@ -95,35 +168,15 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        # 1. WebUI HTML Dashboard
+        # 1. WebUI HTML Dashboard (cached + ETag + gzip)
         if path in ["/", "/index.html"]:
-            html_path = STATIC_DIR / "index.html"
-            if html_path.exists():
-                content = html_path.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(content)))
-                self.end_headers()
-                self.wfile.write(content)
-                return
-            else:
-                self._send_json({"error": "index.html not found"}, 404)
-                return
+            self._send_static_html(STATIC_DIR / "index.html", "index.html not found")
+            return
 
-        # 1b. Mobile Remote Companion App
+        # 1b. Mobile Remote Companion App (cached + ETag + gzip)
         if path in ["/mobile", "/mobile.html", "/remote"]:
-            mobile_path = STATIC_DIR / "mobile.html"
-            if mobile_path.exists():
-                content = mobile_path.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(content)))
-                self.end_headers()
-                self.wfile.write(content)
-                return
-            else:
-                self._send_json({"error": "mobile.html not found"}, 404)
-                return
+            self._send_static_html(STATIC_DIR / "mobile.html", "mobile.html not found")
+            return
 
         # 1c. Remote Access Status & Pairing Telemetry API
         if path == "/api/remote/status":
@@ -132,6 +185,11 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
             status_data["mode"] = self.brain.permissions.mode
             status_data["active_persona"] = self.brain.marvel.get_active_persona().get("name", "Aradhya")
             self._send_json(status_data)
+            return
+
+        # 1c-3. Obscura Agent Browser Status API
+        if path == "/api/browser/status":
+            self._send_json(self.brain.browser.get_obscura_status())
             return
 
         # 1c-2. Local Agent Fleet Status API
@@ -194,40 +252,41 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(svg_fallback)
             return
 
-        # 2. System Status & Telemetry API
+        # 2. System Status & Telemetry API (TTL cached, single memory read)
         if path == "/api/status":
-            mem = self.brain.memory.get_memory_stats()
-            hw = self.brain.system.get_hardware_telemetry()
-            bat = self.brain.system.get_battery_status()
-            windows = self.brain.gui.list_windows().get("windows", [])
-            security = self.brain.security.get_full_security_posture()
-
-            smoothness = self.brain.memory.verify_mint_compatibility()
-
-            self._send_json({
-                "status": "online",
-                "mode": self.brain.permissions.mode,
-                "is_turbo": self.brain.permissions.is_turbo(),
-                "tier": self.brain.hardware_tier,
-                "active_model": self.brain.models.get_active_model(),
-                "smoothness": smoothness,
-                "memory": mem,
-                "hardware": hw,
-                "battery": bat,
-                "windows": windows,
-                "security": security,
-                "interaction": self.brain.interaction.get_status(),
-                "marvel": {
-                    "active": self.brain.marvel.get_active_persona(),
-                    "personas": self.brain.marvel.list_personas()
-                },
-                "pending_approvals": list(self.brain.permissions.pending_approvals.values())
-            })
+            def _build_status():
+                mem = self.brain.memory.get_memory_stats()
+                hw = self.brain.system.get_hardware_telemetry()
+                bat = self.brain.system.get_battery_status()
+                windows = self.brain.gui.list_windows().get("windows", [])
+                security = _ttl_cached("security_posture", 15.0, self.brain.security.get_full_security_posture)
+                smoothness = self.brain.memory.verify_mint_compatibility(mem_stats=mem)
+                return {
+                    "status": "online",
+                    "mode": self.brain.permissions.mode,
+                    "is_turbo": self.brain.permissions.is_turbo(),
+                    "tier": self.brain.hardware_tier,
+                    "active_model": self.brain.models.get_active_model(),
+                    "browser_engine": self.brain.browser.get_obscura_status(),
+                    "smoothness": smoothness,
+                    "memory": mem,
+                    "hardware": hw,
+                    "battery": bat,
+                    "windows": windows,
+                    "security": security,
+                    "interaction": self.brain.interaction.get_status(),
+                    "marvel": {
+                        "active": self.brain.marvel.get_active_persona(),
+                        "personas": self.brain.marvel.list_personas()
+                    },
+                    "pending_approvals": list(self.brain.permissions.pending_approvals.values())
+                }
+            self._send_json(_ttl_cached("status", 2.0, _build_status))
             return
 
         # 3. Dedicated Security Posture API: GET /api/security
         if path == "/api/security":
-            posture = self.brain.security.get_full_security_posture()
+            posture = _ttl_cached("security_posture", 15.0, self.brain.security.get_full_security_posture)
             self._send_json(posture)
             return
 
@@ -245,7 +304,9 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
 
         # 6. Check OS & Software Updates API: GET /api/check_update
         if path == "/api/check_update":
-            update_data = self.brain.updater.get_software_updates_summary()
+            qs = parse_qs(parsed.query)
+            force = qs.get("refresh", ["false"])[0].lower() in ("1", "true", "yes")
+            update_data = self.brain.updater.get_software_updates_summary(force_refresh=force)
             self._send_json(update_data)
             return
 
@@ -256,19 +317,19 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
 
         # 7. Linux Mint PC Smoothness & Hardware Audit: GET /api/smoothness
         if path == "/api/smoothness":
-            compat = self.brain.memory.verify_mint_compatibility()
+            compat = _ttl_cached("smoothness", 5.0, self.brain.memory.verify_mint_compatibility)
             self._send_json(compat)
             return
 
         # 8. Digital Immune Memory & Future Attack Readiness: GET /api/immune
         if path == "/api/immune":
-            immune_data = self.brain.security.get_immune_status()
+            immune_data = _ttl_cached("immune", 10.0, self.brain.security.get_immune_status)
             self._send_json(immune_data)
             return
 
         # 9. Dynamic Threat Escalation Posture: GET /api/defcon
         if path == "/api/defcon":
-            posture = self.brain.security.get_full_security_posture()
+            posture = _ttl_cached("security_posture", 15.0, self.brain.security.get_full_security_posture)
             self._send_json(posture.get("defcon", {}))
             return
 
@@ -338,14 +399,61 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        post_data = self.rfile.read(content_length)
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            self._send_json({"error": "Invalid Content-Length"}, 400)
+            return
+        if content_length < 0 or content_length > 10 * 1024 * 1024:
+            self._send_json({"error": "Invalid request payload size"}, 413)
+            return
+        post_data = self.rfile.read(content_length) if content_length > 0 else b""
         body = {}
         if post_data:
             try:
                 body = json.loads(post_data.decode("utf-8"))
             except Exception:
                 pass
+
+        # 0. Obscura Headless Agent Browser APIs: POST /api/browser/fetch | /api/browser/cdp
+        if path == "/api/browser/fetch":
+            if not self._is_authenticated(body):
+                self._send_json({"error": "Unauthorized"}, 401)
+                return
+            url = body.get("url", "")
+            if not url:
+                self._send_json({"error": "Missing url"}, 400)
+                return
+            res = self.brain.browser.fetch_with_obscura(
+                url=url,
+                dump=body.get("dump", "markdown"),
+                eval_js=body.get("eval"),
+                timeout=int(body.get("timeout", 15)),
+                wait_until=body.get("wait_until"),
+                allow_private_network=bool(body.get("allow_private_network", False)),
+                stealth=bool(body.get("stealth", False)),
+            )
+            self._send_json(res)
+            return
+
+        if path == "/api/browser/cdp":
+            if not self._is_authenticated(body):
+                self._send_json({"error": "Unauthorized"}, 401)
+                return
+            action = body.get("action", "status")
+            if action == "start":
+                res = self.brain.browser.start_obscura_cdp(
+                    port=int(body.get("port", 9222)),
+                    stealth=bool(body.get("stealth", False)),
+                    allow_private_network=bool(body.get("allow_private_network", False)),
+                    workers=int(body.get("workers", 1)),
+                )
+            elif action == "stop":
+                res = self.brain.browser.stop_obscura_cdp()
+            else:
+                res = self.brain.browser.get_obscura_status()
+            self._send_json(res)
+            return
 
         # 1. Chat Execution API: POST /api/chat
         if path == "/api/chat":
@@ -362,12 +470,15 @@ class WebUIRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/mode":
             mode = body.get("mode", "turbo")
             new_mode = self.brain.permissions.set_mode(mode)
+            _invalidate_ttl_cache("status")
+            _invalidate_ttl_cache("security_posture")
             self._send_json({"status": "success", "mode": new_mode, "is_turbo": self.brain.permissions.is_turbo()})
             return
 
         # 3. Security Lockdown: POST /api/lockdown
         if path == "/api/lockdown":
             lockdown_res = self.brain.security.lockdown()
+            _invalidate_ttl_cache()
             self._send_json(lockdown_res)
             return
 
@@ -754,8 +865,13 @@ def get_configured_host() -> str:
     return "127.0.0.1"
 
 
-def run_webui_server(port: int = None, host: str = None):
-    WebUIRequestHandler.brain = AgentBrain()
+class _MintThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def run_webui_server(port: int = None, host: str = None, brain: AgentBrain = None):
+    WebUIRequestHandler.brain = brain if brain is not None else AgentBrain()
     target_port = port or get_configured_port()
     target_host = host or get_configured_host()
 
@@ -764,7 +880,7 @@ def run_webui_server(port: int = None, host: str = None):
     for attempt_port in range(target_port, target_port + 10):
         try:
             server_address = (target_host, attempt_port)
-            httpd = HTTPServer(server_address, WebUIRequestHandler)
+            httpd = _MintThreadingHTTPServer(server_address, WebUIRequestHandler)
             target_port = attempt_port
             break
         except OSError:

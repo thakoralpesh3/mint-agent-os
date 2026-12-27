@@ -74,9 +74,23 @@ sudo chmod +x "$WORK_DIR/custom_root/opt/mint-agent/agent/main.py"
 sudo chmod +x "$WORK_DIR/custom_root/opt/mint-agent/agent/ui/hud_overlay.py"
 sudo ln -sf /opt/mint-agent/agent/cli.py "$WORK_DIR/custom_root/usr/local/bin/mint-agent"
 
+# 5b. Install Obscura Rust Headless Browser for AI Agents
+echo "Installing Obscura headless browser into /opt/obscura..."
+if [ -f "$BASE_DIR/scripts/install_obscura.sh" ]; then
+    sudo chmod +x "$BASE_DIR/scripts/install_obscura.sh"
+    sudo "$BASE_DIR/scripts/install_obscura.sh" \
+        --stealth \
+        --prefix "$WORK_DIR/custom_root/opt/obscura" \
+        --bin-dir "$WORK_DIR/custom_root/usr/local/bin" || \
+        echo "⚠️ Obscura download skipped during ISO build (install later via /opt/mint-agent/scripts/install_obscura.sh --stealth)"
+    sudo ln -sf /opt/obscura/obscura "$WORK_DIR/custom_root/usr/local/bin/obscura" 2>/dev/null || true
+    sudo ln -sf /opt/obscura/obscura-worker "$WORK_DIR/custom_root/usr/local/bin/obscura-worker" 2>/dev/null || true
+fi
+
 # 6. Install Systemd Services & Autostart
 echo "Installing systemd service and desktop autostart..."
 sudo cp "$SCRIPT_DIR/configs/mint-agent.service" "$WORK_DIR/custom_root/etc/systemd/system/"
+sudo cp "$SCRIPT_DIR/configs/obscura-cdp.service" "$WORK_DIR/custom_root/etc/systemd/system/"
 sudo cp "$SCRIPT_DIR/configs/mint-agent-hud.desktop" "$WORK_DIR/custom_root/etc/xdg/autostart/"
 sudo cp "$SCRIPT_DIR/configs/mint-agent-hud.desktop" "$WORK_DIR/custom_root/usr/share/applications/"
 sudo cp "$SCRIPT_DIR/configs/mint-agent-webui.desktop" "$WORK_DIR/custom_root/usr/share/applications/"

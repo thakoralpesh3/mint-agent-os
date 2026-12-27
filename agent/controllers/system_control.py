@@ -109,9 +109,37 @@ class SystemController:
     # ==================== BATTERY & POWER ====================
 
     def get_battery_status(self) -> Dict[str, Any]:
-        """Returns battery charge percentage, state (charging/discharging), and health."""
+        """Returns battery charge percentage, state (charging/discharging), and health using sysfs first."""
+        power_dir = os.path.join("/sys/class/power_supply")
+        if os.path.isdir(power_dir):
+            try:
+                bat_entries = sorted(e for e in os.listdir(power_dir) if e.startswith("BAT"))
+                if bat_entries:
+                    bat_dir = os.path.join(power_dir, bat_entries[0])
+                    cap_path = os.path.join(bat_dir, "capacity")
+                    status_path = os.path.join(bat_dir, "status")
+                    pct = None
+                    state = "unknown"
+                    if os.path.exists(cap_path):
+                        with open(cap_path, "r") as f:
+                            pct = f"{f.read().strip()}%"
+                    if os.path.exists(status_path):
+                        with open(status_path, "r") as f:
+                            state = f.read().strip().lower()
+                    if pct is not None:
+                        return {
+                            "percentage": pct,
+                            "state": state,
+                            "source": "sysfs",
+                            "status": "success"
+                        }
+                elif not any(e.startswith("AC") for e in os.listdir(power_dir)):
+                    return {"status": "desktop_no_battery", "percentage": "100%", "state": "AC"}
+            except Exception:
+                pass
+
         if not self._has_upower:
-            return {"error": "upower not available"}
+            return {"status": "desktop_no_battery", "percentage": "100%", "state": "AC"}
 
         try:
             enum_res = subprocess.run(
@@ -140,6 +168,7 @@ class SystemController:
                 "state": info.get("state"),
                 "time_to_empty": info.get("time to empty"),
                 "time_to_full": info.get("time to full"),
+                "source": "upower",
                 "status": "success"
             }
         except Exception as e:

@@ -8,13 +8,17 @@ Enables users to customize, switch, and orchestrate AI models:
 """
 
 import os
+import re
 import sys
 import json
 import time
+import threading
+import http.client
+import urllib.parse
 import urllib.request
 import urllib.error
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Iterator
 
 CONFIG_DIR = Path(os.path.expanduser("~/.config/mint-agent"))
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
@@ -163,6 +167,8 @@ class ModelManager:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         self.settings = self._load_settings()
         self.keys = self._load_keys()
+        self._conn_pool: Dict[str, http.client.HTTPConnection] = {}
+        self._conn_lock = threading.Lock()
 
     def _load_settings(self) -> Dict[str, Any]:
         if SETTINGS_FILE.exists():
@@ -364,8 +370,115 @@ class ModelManager:
         # 2. Offline SLM Execution
         return self._generate_offline(model_id, prompt, system_prompt)
 
+    def _get_connection(self, parsed: urllib.parse.SplitResult, timeout: int = 12) -> http.client.HTTPConnection:
+        key = f"{parsed.scheme}://{parsed.netloc}"
+        with self._conn_lock:
+            conn = self._conn_pool.get(key)
+            if conn is not None:
+                return conn
+            if parsed.scheme == "https":
+                conn = http.client.HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout)
+            else:
+                conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout)
+            self._conn_pool[key] = conn
+            return conn
+
+    def _drop_connection(self, parsed: urllib.parse.SplitResult) -> None:
+        key = f"{parsed.scheme}://{parsed.netloc}"
+        with self._conn_lock:
+            conn = self._conn_pool.pop(key, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def _post_json_keepalive(self, url: str, payload: Dict[str, Any], headers: Dict[str, str], timeout: int = 12) -> Dict[str, Any]:
+        """POSTs JSON using a pooled keep-alive connection with one automatic reconnect on stale socket."""
+        parsed = urllib.parse.urlsplit(url)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += f"?{parsed.query}"
+        body = json.dumps(payload).encode("utf-8")
+        req_headers = {"Connection": "keep-alive", **headers}
+
+        last_err = None
+        for attempt in range(2):
+            conn = self._get_connection(parsed, timeout=timeout)
+            try:
+                conn.timeout = timeout
+                conn.request("POST", path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status >= 400:
+                    raise RuntimeError(f"HTTP {resp.status}: {raw.decode('utf-8', errors='ignore')[:200]}")
+                return json.loads(raw.decode("utf-8"))
+            except (http.client.HTTPException, OSError) as exc:
+                last_err = exc
+                self._drop_connection(parsed)
+                if attempt == 1:
+                    raise
+        raise last_err or RuntimeError("HTTP request failed")
+
+    def generate_stream(self, prompt: str, system_prompt: Optional[str] = None) -> Iterator[str]:
+        """Streams response chunks from OpenAI-compatible or Ollama backends, falling back to single-shot generate."""
+        active = self.get_active_model()
+        provider = active.get("provider", "offline")
+        model_id = active.get("id", "qwen2.5-0.5b-instruct")
+
+        if provider in ("openai", "custom", "ollama"):
+            try:
+                if provider == "openai":
+                    key = self.get_api_key("openai")
+                    if not key:
+                        raise ValueError("Missing OPENAI_API_KEY")
+                    url = "https://api.openai.com/v1/chat/completions"
+                    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {key}"}
+                else:
+                    base_url = self.settings.get("custom_api_url", "http://localhost:11434/v1")
+                    url = f"{base_url.rstrip('/')}/chat/completions"
+                    headers = {"Content-Type": "application/json"}
+                    key = self.get_api_key(provider)
+                    if key:
+                        headers["Authorization"] = f"Bearer {key}"
+
+                messages = []
+                if system_prompt:
+                    messages.append({"role": "system", "content": system_prompt})
+                messages.append({"role": "user", "content": prompt})
+
+                parsed = urllib.parse.urlsplit(url)
+                path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+                payload = {"model": model_id, "messages": messages, "stream": True}
+                conn = self._get_connection(parsed, timeout=30)
+                conn.request("POST", path, body=json.dumps(payload).encode("utf-8"), headers=headers)
+                resp = conn.getresponse()
+                if resp.status >= 400:
+                    self._drop_connection(parsed)
+                    raise RuntimeError(f"HTTP {resp.status}")
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    text_line = line.decode("utf-8", errors="ignore").strip()
+                    if not text_line.startswith("data:"):
+                        continue
+                    data_str = text_line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    chunk = json.loads(data_str)
+                    delta = chunk.get("choices", [{}])[0].get("delta", {}).get("content")
+                    if delta:
+                        yield delta
+                return
+            except Exception:
+                pass
+
+        single = self.generate(prompt, system_prompt=system_prompt)
+        yield single.get("text", "")
+
     def _generate_online(self, provider: str, model_id: str, prompt: str, system_prompt: Optional[str]) -> Dict[str, Any]:
-        """Dispatches request to online API."""
+        """Dispatches request to online API using persistent keep-alive connections."""
         key = self.get_api_key(provider)
 
         # A. Google Gemini API
@@ -373,23 +486,17 @@ class ModelManager:
             if not key:
                 raise ValueError("Missing GEMINI_API_KEY. Configure with 'mint-agent --set-key gemini <KEY>'")
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={key}"
-            payload = {
+            payload: Dict[str, Any] = {
                 "contents": [{"parts": [{"text": prompt}]}]
             }
             if system_prompt:
                 payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
 
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"}
-            )
             start_t = time.time()
-            with urllib.request.urlopen(req, timeout=12) as response:
-                data = json.loads(response.read().decode("utf-8"))
-                latency = round((time.time() - start_t) * 1000, 1)
-                text = data["candidates"][0]["content"]["parts"][0]["text"]
-                return {"text": text, "latency_ms": latency}
+            data = self._post_json_keepalive(url, payload, {"Content-Type": "application/json"}, timeout=12)
+            latency = round((time.time() - start_t) * 1000, 1)
+            text = data["candidates"][0]["content"]["parts"][0]["text"]
+            return {"text": text, "latency_ms": latency}
 
         # B. OpenAI API
         elif provider == "openai":
@@ -406,38 +513,35 @@ class ModelManager:
                 "messages": messages,
                 "temperature": 0.2
             }
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {key}"
-                }
-            )
             start_t = time.time()
-            with urllib.request.urlopen(req, timeout=12) as response:
-                data = json.loads(response.read().decode("utf-8"))
-                latency = round((time.time() - start_t) * 1000, 1)
-                text = data["choices"][0]["message"]["content"]
-                return {"text": text, "latency_ms": latency}
+            data = self._post_json_keepalive(
+                url,
+                payload,
+                {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+                timeout=12,
+            )
+            latency = round((time.time() - start_t) * 1000, 1)
+            text = data["choices"][0]["message"]["content"]
+            return {"text": text, "latency_ms": latency}
 
         # C. Custom OpenAI-compatible / LocalAI / Ollama
-        elif provider in ["custom", "ollama"]:
+        elif provider in ("custom", "ollama"):
             base_url = self.settings.get("custom_api_url", "http://localhost:11434/v1")
             url = f"{base_url.rstrip('/')}/chat/completions"
             headers = {"Content-Type": "application/json"}
             if key:
                 headers["Authorization"] = f"Bearer {key}"
 
-            messages = [{"role": "user", "content": prompt}]
+            messages = []
+            if system_prompt:
+                messages.append({"role": "system", "content": system_prompt})
+            messages.append({"role": "user", "content": prompt})
             payload = {"model": model_id, "messages": messages}
-            req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
             start_t = time.time()
-            with urllib.request.urlopen(req, timeout=12) as response:
-                data = json.loads(response.read().decode("utf-8"))
-                latency = round((time.time() - start_t) * 1000, 1)
-                text = data["choices"][0]["message"]["content"]
-                return {"text": text, "latency_ms": latency}
+            data = self._post_json_keepalive(url, payload, headers, timeout=12)
+            latency = round((time.time() - start_t) * 1000, 1)
+            text = data["choices"][0]["message"]["content"]
+            return {"text": text, "latency_ms": latency}
 
         raise ValueError(f"Unsupported provider: {provider}")
 

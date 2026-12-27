@@ -9,6 +9,8 @@ import os
 import json
 import time
 import re
+import atexit
+import threading
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Callable
 
@@ -16,6 +18,7 @@ from typing import Dict, Any, List, Optional, Callable
 DEFAULT_DB_PATH = Path(os.path.expanduser("~/.config/mint-agent/neural_memory.json"))
 MAX_FACTS = 200
 MAX_EVENTS = 100
+FLUSH_DEBOUNCE_SEC = 2.0
 
 
 class NeuralMemory:
@@ -24,7 +27,11 @@ class NeuralMemory:
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = db_path or DEFAULT_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._dirty = False
+        self._flush_timer: Optional[threading.Timer] = None
         self.data = self._load()
+        atexit.register(self.flush)
 
     def _load(self) -> Dict[str, Any]:
         if self.db_path.exists():
@@ -41,11 +48,34 @@ class NeuralMemory:
         return {"facts": [], "routines": {}, "events": []}
 
     def _save(self) -> None:
+        """Atomic compact JSON write (caller holds self._lock)."""
         try:
-            with open(self.db_path, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2)
+            tmp_path = self.db_path.with_suffix(".tmp")
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, separators=(",", ":"))
+            tmp_path.replace(self.db_path)
+            self._dirty = False
         except Exception:
             pass
+
+    def _schedule_flush(self) -> None:
+        """Schedules a debounced async flush so hot-path logging never blocks on disk I/O."""
+        self._dirty = True
+        if self._flush_timer is not None and self._flush_timer.is_alive():
+            return
+        timer = threading.Timer(FLUSH_DEBOUNCE_SEC, self.flush)
+        timer.daemon = True
+        self._flush_timer = timer
+        timer.start()
+
+    def flush(self) -> None:
+        """Flushes pending dirty state to disk immediately."""
+        with self._lock:
+            if self._flush_timer is not None:
+                self._flush_timer.cancel()
+                self._flush_timer = None
+            if self._dirty:
+                self._save()
 
     def remember(self, fact: str, tag: str = "general") -> Dict[str, Any]:
         """Stores a user fact or preference in persistent episodic memory."""
@@ -59,16 +89,20 @@ class NeuralMemory:
             "tag": tag,
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
         }
-        self.data["facts"].append(entry)
-        if len(self.data["facts"]) > MAX_FACTS:
-            self.data["facts"] = self.data["facts"][-MAX_FACTS:]
-        self._save()
-        return {"status": "saved", "entry": entry, "total_facts": len(self.data["facts"])}
+        with self._lock:
+            self.data["facts"].append(entry)
+            if len(self.data["facts"]) > MAX_FACTS:
+                self.data["facts"] = self.data["facts"][-MAX_FACTS:]
+            self._save()
+            total = len(self.data["facts"])
+        return {"status": "saved", "entry": entry, "total_facts": total}
 
     def recall(self, query: str = "", limit: int = 5) -> Dict[str, Any]:
         """Retrieves matching facts and recent events using token overlap scoring."""
         q_tokens = set(re.findall(r"\w+", query.lower()))
-        facts = self.data.get("facts", [])
+        with self._lock:
+            facts = list(self.data.get("facts", []))
+            recent_events = list(self.data.get("events", [])[-5:])
 
         if not q_tokens:
             matches = list(reversed(facts[-limit:]))
@@ -86,7 +120,7 @@ class NeuralMemory:
             "query": query,
             "matches": matches,
             "match_count": len(matches),
-            "recent_events": self.data.get("events", [])[-5:]
+            "recent_events": recent_events
         }
 
     def forget(self, query: str) -> Dict[str, Any]:
@@ -94,26 +128,29 @@ class NeuralMemory:
         q_low = query.strip().lower()
         if not q_low:
             return {"status": "failed", "error": "Specify what to forget."}
-        before = len(self.data["facts"])
-        self.data["facts"] = [f for f in self.data["facts"] if q_low not in f["fact"].lower()]
-        removed = before - len(self.data["facts"])
-        if removed:
-            self._save()
-        return {"status": "success", "removed": removed, "remaining": len(self.data["facts"])}
+        with self._lock:
+            before = len(self.data["facts"])
+            self.data["facts"] = [f for f in self.data["facts"] if q_low not in f["fact"].lower()]
+            removed = before - len(self.data["facts"])
+            if removed:
+                self._save()
+            remaining = len(self.data["facts"])
+        return {"status": "success", "removed": removed, "remaining": remaining}
 
     def log_event(self, prompt: str, mode: str) -> None:
-        """Records a non-trivial command event in the rolling ring buffer."""
+        """Records a non-trivial command event in the rolling ring buffer (debounced write)."""
         p_clean = prompt.strip()
         if not p_clean or p_clean.lower() in {"status", "help", "exit"}:
             return
-        self.data["events"].append({
-            "prompt": p_clean[:120],
-            "mode": mode,
-            "ts": time.strftime("%H:%M:%S")
-        })
-        if len(self.data["events"]) > MAX_EVENTS:
-            self.data["events"] = self.data["events"][-MAX_EVENTS:]
-        self._save()
+        with self._lock:
+            self.data["events"].append({
+                "prompt": p_clean[:120],
+                "mode": mode,
+                "ts": time.strftime("%H:%M:%S")
+            })
+            if len(self.data["events"]) > MAX_EVENTS:
+                self.data["events"] = self.data["events"][-MAX_EVENTS:]
+            self._schedule_flush()
 
     def save_routine(self, name: str, steps_text: str) -> Dict[str, Any]:
         """Teaches Aradhya a named multi-step routine (steps split by 'then' or ';')."""

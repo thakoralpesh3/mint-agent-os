@@ -27,35 +27,63 @@ class ThreatDetector:
         r"curl\s+.*\|\s*sh",
         r"wget\s+.*\|\s*sh"
     ]
+    _COMPILED_MALICIOUS_PATTERNS = [
+        (pat, re.compile(pat, re.IGNORECASE)) for pat in MALICIOUS_CMD_PATTERNS
+    ]
+    _IP_RE = re.compile(r"from\s+(\d+\.\d+\.\d+\.\d+)")
 
-    SUSPICIOUS_PATHS = [
+    SUSPICIOUS_PATHS = (
         "/tmp",
         "/var/tmp",
         "/dev/shm"
-    ]
+    )
 
     def __init__(self, immune_system=None):
         self.immune = immune_system
+        self._custom_sig_cache: List[tuple] = []
+        self._custom_sig_mtime: float = -1.0
+
+    def _get_compiled_custom_signatures(self) -> List[tuple]:
+        """Loads and compiles custom immune signatures once per file change."""
+        if not self.immune:
+            return []
+        try:
+            sig_file = getattr(self.immune, "custom_signatures_file", None)
+            if sig_file is not None and sig_file.exists():
+                mtime = sig_file.stat().st_mtime
+                if mtime == self._custom_sig_mtime:
+                    return self._custom_sig_cache
+                self._custom_sig_mtime = mtime
+            raw_sigs = self.immune.get_custom_signatures()
+            compiled = []
+            for cs in raw_sigs:
+                pat = cs.get("pattern", "")
+                if not pat:
+                    continue
+                try:
+                    compiled.append((cs.get("name"), pat, re.compile(pat, re.IGNORECASE)))
+                except re.error:
+                    continue
+            self._custom_sig_cache = compiled
+            return compiled
+        except Exception:
+            return self._custom_sig_cache
 
     def scan_all_threats(self) -> Dict[str, Any]:
         """Runs a complete system audit and categorizes threats by severity."""
         threats = []
 
         # 1. Network Sentry
-        net_threats = self.scan_network_threats()
-        threats.extend(net_threats)
+        threats.extend(self.scan_network_threats())
 
         # 2. Process & Malware Sentry
-        proc_threats = self.scan_process_threats()
-        threats.extend(proc_threats)
+        threats.extend(self.scan_process_threats())
 
         # 3. Persistence & Privilege Escalation Sentry
-        persist_threats = self.scan_persistence_threats()
-        threats.extend(persist_threats)
+        threats.extend(self.scan_persistence_threats())
 
         # 4. Authentication & Brute-Force Sentry
-        auth_threats = self.scan_auth_threats()
-        threats.extend(auth_threats)
+        threats.extend(self.scan_auth_threats())
 
         # Count by severity
         crit_count = sum(1 for t in threats if t.get("severity") == "CRITICAL")
@@ -92,10 +120,10 @@ class ThreatDetector:
                     proc_info = parts[6] if len(parts) > 6 else ""
 
                     # Check for wildcard binding (0.0.0.0 or [::])
-                    if ("0.0.0.0:" in local_addr or "*:" in local_addr) and state in ["LISTEN", "UNCONN"]:
+                    if ("0.0.0.0:" in local_addr or "*:" in local_addr) and state in ("LISTEN", "UNCONN"):
                         port = local_addr.split(":")[-1]
                         # Don't flag standard secure local mDNS unless rogue
-                        if port in ["5353", "33441"]:
+                        if port in ("5353", "33441"):
                             continue
 
                         threats.append({
@@ -115,23 +143,89 @@ class ThreatDetector:
 
     # ==================== PROCESS SENTRY ====================
 
+    def _iter_processes(self):
+        """Enumerates (pid, comm, args) directly from /proc with zero subprocess forks."""
+        proc_dir = Path("/proc")
+        if not proc_dir.exists():
+            return
+        for entry in proc_dir.iterdir():
+            name = entry.name
+            if not name.isdigit():
+                continue
+            try:
+                cmdline_raw = (entry / "cmdline").read_bytes()
+                if not cmdline_raw:
+                    continue
+                args = cmdline_raw.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+                if not args:
+                    continue
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+                yield name, comm, args
+            except OSError:
+                continue
+
     def scan_process_threats(self) -> List[Dict[str, Any]]:
         """Scans running processes for rogue execution paths and malicious commands."""
         threats = []
-        try:
-            res = subprocess.run(
-                ["ps", "-eo", "pid,user,%cpu,%mem,comm,args"],
-                capture_output=True, text=True, check=True
-            )
-            lines = res.stdout.splitlines()
-            for line in lines[1:]:
-                parts = line.split(maxsplit=5)
-                if len(parts) >= 6:
-                    pid, user, cpu, mem, comm, args = parts
+        custom_sigs = self._get_compiled_custom_signatures()
 
-                    # 1. Check for malicious command line patterns
-                    for pattern in self.MALICIOUS_CMD_PATTERNS:
-                        if re.search(pattern, args, re.IGNORECASE):
+        try:
+            proc_iter = self._iter_processes()
+            found_any = False
+            for pid, comm, args in proc_iter:
+                found_any = True
+                # 1. Check for malicious command line patterns
+                for pattern, compiled in self._COMPILED_MALICIOUS_PATTERNS:
+                    if compiled.search(args):
+                        threats.append({
+                            "severity": "CRITICAL",
+                            "category": "MALICIOUS_PROCESS",
+                            "title": f"Suspicious Command Pattern Detected ({comm})",
+                            "details": f"PID {pid} matches known intrusion pattern '{pattern}': {args[:80]}",
+                            "pid": pid,
+                            "command": comm,
+                            "remediation": f"Kill process immediately: kill -9 {pid}"
+                        })
+
+                # 2. Check for binaries running from temporary directories
+                for susp_dir in self.SUSPICIOUS_PATHS:
+                    if susp_dir in args:
+                        threats.append({
+                            "severity": "HIGH",
+                            "category": "SUSPICIOUS_EXEC_PATH",
+                            "title": f"Binary Executing from Temporary Directory ({susp_dir})",
+                            "details": f"PID {pid} ({comm}) running inside {susp_dir}: {args[:70]}",
+                            "pid": pid,
+                            "command": comm,
+                            "remediation": f"Verify legitimacy or terminate: kill -9 {pid}"
+                        })
+
+                # 3. Check cached, pre-compiled custom learned immune signatures
+                for sig_name, pat, compiled in custom_sigs:
+                    if compiled.search(args):
+                        threats.append({
+                            "severity": "CRITICAL",
+                            "category": "LEARNED_IMMUNE_THREAT",
+                            "title": f"Immune Match: Known Attack Pattern ({sig_name})",
+                            "details": f"PID {pid} matches learned antibody pattern '{pat}': {args[:80]}",
+                            "pid": pid,
+                            "command": comm,
+                            "remediation": f"Block execution & kill -9 {pid}"
+                        })
+
+            if not found_any:
+                # Fallback for non-procfs environments
+                res = subprocess.run(
+                    ["ps", "-eo", "pid,comm,args"],
+                    capture_output=True, text=True, check=True
+                )
+                for line in res.stdout.splitlines()[1:]:
+                    parts = line.split(maxsplit=2)
+                    if len(parts) < 3:
+                        continue
+                    pid, comm, args = parts
+                    for pattern, compiled in self._COMPILED_MALICIOUS_PATTERNS:
+                        if compiled.search(args):
                             threats.append({
                                 "severity": "CRITICAL",
                                 "category": "MALICIOUS_PROCESS",
@@ -141,39 +235,6 @@ class ThreatDetector:
                                 "command": comm,
                                 "remediation": f"Kill process immediately: kill -9 {pid}"
                             })
-
-                    # 2. Check for binaries running from temporary directories
-                    for susp_dir in self.SUSPICIOUS_PATHS:
-                        if susp_dir in args:
-                            threats.append({
-                                "severity": "HIGH",
-                                "category": "SUSPICIOUS_EXEC_PATH",
-                                "title": f"Binary Executing from Temporary Directory ({susp_dir})",
-                                "details": f"PID {pid} ({comm}) running inside {susp_dir}: {args[:70]}",
-                                "pid": pid,
-                                "command": comm,
-                                "remediation": f"Verify legitimacy or terminate: kill -9 {pid}"
-                            })
-
-                    # 3. Check custom learned immune signatures
-                    if self.immune:
-                        try:
-                            custom_sigs = self.immune.get_custom_signatures()
-                            for cs in custom_sigs:
-                                pat = cs.get("pattern", "")
-                                if pat and re.search(pat, args, re.IGNORECASE):
-                                    threats.append({
-                                        "severity": "CRITICAL",
-                                        "category": "LEARNED_IMMUNE_THREAT",
-                                        "title": f"Immune Match: Known Attack Pattern ({cs.get('name')})",
-                                        "details": f"PID {pid} matches learned antibody pattern '{pat}': {args[:80]}",
-                                        "pid": pid,
-                                        "command": comm,
-                                        "remediation": f"Block execution & kill -9 {pid}"
-                                    })
-                        except Exception:
-                            pass
-
         except Exception as e:
             threats.append({"severity": "MEDIUM", "category": "AUDIT_ERROR", "title": f"Process scan error: {e}"})
 
@@ -185,15 +246,15 @@ class ThreatDetector:
         """Checks crontabs and system persistence hooks."""
         threats = []
 
-        # Check /etc/crontab and /var/spool/cron
+        # Check /etc/crontab and /etc/cron.*
         cron_paths = ["/etc/crontab"] + glob.glob("/etc/cron.*/*")
         for path in cron_paths:
             try:
                 if os.path.isfile(path):
                     with open(path, "r", encoding="utf-8", errors="ignore") as f:
                         content = f.read()
-                    for pattern in self.MALICIOUS_CMD_PATTERNS:
-                        if re.search(pattern, content, re.IGNORECASE):
+                    for pattern, compiled in self._COMPILED_MALICIOUS_PATTERNS:
+                        if compiled.search(content):
                             threats.append({
                                 "severity": "CRITICAL",
                                 "category": "PERSISTENCE_ATTACK",
@@ -209,6 +270,17 @@ class ThreatDetector:
 
     # ==================== AUTHENTICATION & BRUTE-FORCE SENTRY ====================
 
+    def _tail_lines(self, path: Path, max_lines: int = 200, max_bytes: int = 65536) -> List[str]:
+        """Reads only the trailing chunk of a log file to avoid loading huge logs into RAM."""
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - max_bytes)
+            f.seek(start, os.SEEK_SET)
+            data = f.read().decode("utf-8", errors="ignore")
+        lines = data.splitlines()
+        return lines[-max_lines:]
+
     def scan_auth_threats(self) -> List[Dict[str, Any]]:
         """Scans system authentication logs for brute-force attacks and failed SSH attempts."""
         threats = []
@@ -218,12 +290,11 @@ class ThreatDetector:
 
         if auth_log.exists() and os.access(str(auth_log), os.R_OK):
             try:
-                with open(auth_log, "r", encoding="utf-8", errors="ignore") as f:
-                    lines = f.readlines()[-200:]
+                lines = self._tail_lines(auth_log, max_lines=200)
                 for line in lines:
                     if "Failed password" in line or "authentication failure" in line:
                         failed_count += 1
-                        m = re.search(r"from\s+(\d+\.\d+\.\d+\.\d+)", line)
+                        m = self._IP_RE.search(line)
                         if m:
                             attacker_ips.add(m.group(1))
             except Exception:
@@ -237,7 +308,7 @@ class ThreatDetector:
                     "title": f"Brute-Force Authentication Attempt Detected ({ip})",
                     "details": f"{failed_count} failed login attempts recorded from hostile IP {ip}.",
                     "hostile_ip": ip,
-                    "remediation": f"Ban IP permanently via UFW and sever connections."
+                    "remediation": "Ban IP permanently via UFW and sever connections."
                 })
 
         return threats
